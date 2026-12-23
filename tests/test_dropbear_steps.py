@@ -561,7 +561,7 @@ class OpenVpnProfile(unittest.TestCase):
                 mock.patch.object(manage, "ETC_DIR", str(root)):
             written = manage.ensure_openvpn_client_files(state)
         profiles = [p for p in written if p.endswith(".ovpn")]
-        self.assertEqual(len(profiles), 2)
+        self.assertEqual(len(profiles), 4)  # udp, tcp, 443, 80
         for path in profiles:
             text = pathlib.Path(path).read_text()
             self.assertIn("cipher AES-256-GCM", text)

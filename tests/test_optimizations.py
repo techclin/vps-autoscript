@@ -410,11 +410,11 @@ class InstallerLines(unittest.TestCase):
     def test_version_and_manifest(self):
         self.assertEqual(
             re.findall(r'(?m)^SCRIPT_VERSION="([^"]+)"$', INSTALL),
-            ["1.0.8"])
+            ["1.0.9"])
         manifest = json.loads((ROOT / "versions.json").read_text())
         self.assertIn([v["version"] for v in manifest["versions"]],
-                      (["1.0.0", "1.0.1", "1.0.2", "1.0.3", "1.0.4", "1.0.5", "1.0.6", "1.0.7"],
-                       ["1.0.0", "1.0.1", "1.0.2", "1.0.3", "1.0.4", "1.0.5", "1.0.6", "1.0.7", "1.0.8"]))  # before/after manifest
+                      (["1.0.0", "1.0.1", "1.0.2", "1.0.3", "1.0.4", "1.0.5", "1.0.6", "1.0.7", "1.0.8"],
+                       ["1.0.0", "1.0.1", "1.0.2", "1.0.3", "1.0.4", "1.0.5", "1.0.6", "1.0.7", "1.0.8", "1.0.9"]))  # before/after manifest
         changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
         self.assertRegex(changelog, r"(?m)^## v?1\.0\.2$")
 

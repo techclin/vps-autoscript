@@ -2364,7 +2364,12 @@ def xray_config(state):
                                    "prioritizeIPv6": False,
                                    "interleave": 1,
                                    "maxConcurrentTry": 4}}}},
-            {"protocol": "blackhole", "tag": "blocked"},
+            # No blackhole outbound: Xray 26.12.22 deprecates it for
+            # removal. Its replacement is a freedom outbound whose
+            # firewall blocks every target, which is what the routing
+            # rules below send private IPs (and optionally QUIC) to.
+            {"protocol": "freedom", "tag": "blocked",
+             "settings": {"firewall": [{"action": "block"}]}},
         ],
         "routing": {"domainStrategy": "IPIfNonMatch", "rules": (
             # API first, always. The optional QUIC rule is Xray routing
@@ -2717,6 +2722,46 @@ def download_url(state):
 
 
 
+def openvpn_payload(domain, port):
+    """Exact injector payload for the 443/80 OpenVPN profiles.
+
+    The any-payload proxy discards this block, answers one 101 to an
+    app that waits, then bridges the raw OpenVPN stream that follows
+    to OpenVPN TCP. 443 additionally needs the app's TLS wrap (SNI
+    the domain, or the user's bug host); 80 is plain. The payload
+    cannot ride inside the .ovpn itself: OpenVPN's http-proxy mode
+    expects a 200 answer, and this proxy answers 101, so the payload
+    is shown beside the download and as a comment in the file.
+    """
+    return (f"CONNECT {domain}:{port} HTTP/1.1[crlf]"
+            f"Host: {domain}[crlf][crlf]")
+
+def ssh_ws_payload(domain):
+    """Exact injector payload for SSH WebSocket (/ssh-ws) on 443/80.
+
+    HAProxy routes a first path of /ssh-ws to the SSH-WS proxy, which
+    answers this keyless upgrade with one 101 and then bridges raw
+    SSH (apps that add a real Sec-WebSocket-Key get true WebSocket
+    framing instead). Same payload on both ports: 443 additionally
+    needs the app's TLS wrap (SNI the domain, or the user's bug
+    host); 80 is plain.
+    """
+    return (f"GET /ssh-ws HTTP/1.1[crlf]Host: {domain}[crlf]"
+            "Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]")
+
+
+def ssh_any_payload(domain):
+    """Exact any-payload example for SSH on 443/80.
+
+    Every non-reserved first path goes to the any-payload proxy,
+    which discards this block, answers one 101 to an app that waits
+    (or nothing to one that pipelines its SSH banner), then bridges
+    raw SSH. 443 needs the app's TLS wrap; 80 is plain.
+    """
+    return (f"GET / HTTP/1.1[crlf]Host: {domain}[crlf]"
+            "Upgrade: websocket[crlf][crlf]")
+
+
 def ensure_openvpn_client_files(state):
     """(Re)write the shared .ovpn files and their download index.
 
@@ -2742,7 +2787,10 @@ def ensure_openvpn_client_files(state):
     directory = os.path.join(ETC_DIR, "clients")
     os.makedirs(directory, exist_ok=True)
     written = []
-    for proto in ("tcp", "udp"):
+    for filename, proto, port in (("client-tcp.ovpn", "tcp", 1194),
+                                  ("client-udp.ovpn", "udp", 1194),
+                                  ("client-443.ovpn", "tcp", 443),
+                                  ("client-80.ovpn", "tcp", 80)):
         # Tunnel gateway for this protocol (see install.sh
         # write_openvpn subnets); the profile carries it as the
         # first/only DNS so it wins over app defaults.
@@ -2777,10 +2825,21 @@ def ensure_openvpn_client_files(state):
                         "0.0.0.0/0").address_exclude(excluded))
             except ValueError:
                 routes = ""
-        content = f"""client
+        header = ""
+        if port in (443, 80):
+            mode = ("TLS ON, SNI " + state["domain"]
+                    + " (or your bug host)" if port == 443
+                    else "TLS OFF / plain")
+            header = (f"# OpenVPN {port} for injector apps: {mode}.\n"
+                      "# Paste this payload in the app:\n"
+                      f"# {openvpn_payload(state['domain'], port)}\n"
+                      "# A plain OpenVPN app cannot use this file "
+                      "without the payload;\n# use client-tcp.ovpn "
+                      "or client-udp.ovpn there.\n")
+        content = f"""{header}client
 dev tun
 proto {proto}
-remote {state['domain']} 1194
+remote {state['domain']} {port}
 resolv-retry infinite
 nobind
 persist-key
@@ -2811,11 +2870,11 @@ verb 3
 {ta}
 </tls-crypt>
 """
-        path = os.path.join(directory, f"client-{proto}.ovpn")
+        path = os.path.join(directory, filename)
         atomic_write(path, content, 0o640)
         written.append(path)
     index = os.path.join(directory, "index.html")
-    atomic_write(index, """<!doctype html>
+    atomic_write(index, f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>OpenVPN client files</title></head>
@@ -2825,7 +2884,14 @@ with the username and password you were given.</p>
 <ul>
 <li><a href="client-udp.ovpn" download>client-udp.ovpn</a> (UDP 1194, recommended)</li>
 <li><a href="client-tcp.ovpn" download>client-tcp.ovpn</a> (TCP 1194)</li>
-</ul></body></html>
+<li><a href="client-443.ovpn" download>client-443.ovpn</a> (TCP 443, injector payload, TLS on)</li>
+<li><a href="client-80.ovpn" download>client-80.ovpn</a> (TCP 80, injector payload, TLS off)</li>
+</ul>
+<p>443 payload (TLS on, SNI {html.escape(state['domain'])} or your bug host):<br>
+<code>{html.escape(openvpn_payload(state['domain'], 443))}</code></p>
+<p>80 payload (TLS off / plain):<br>
+<code>{html.escape(openvpn_payload(state['domain'], 80))}</code></p>
+</body></html>
 """, 0o640)
     written.append(index)
     # nginx workers read through the unguessable token path; nobody else.
@@ -3074,15 +3140,18 @@ def show_ssh(state, acct, password=None, created=False):
                "— any method,"))
     print(_dim("  path, Host/SNI or headers, one block or several "
                "pipelined. For example:"))
-    print(f"  GET / HTTP/1.1[crlf]Host: {domain}[crlf]"
-          "Upgrade: websocket[crlf][crlf]")
+    print(_dim("  SSH-WS 443 payload (TLS ON, SNI " + domain
+               + " or your bug host):"))
+    print("  " + ssh_ws_payload(domain))
+    print(_dim("  SSH-WS 80 payload (TLS OFF / plain):"))
+    print("  " + ssh_ws_payload(domain))
+    print(_dim("  SSH any-payload (443 TLS / 80 plain):"))
+    print("  " + ssh_any_payload(domain))
     print(_dim("  Wait for the 101, or start SSH straight away "
                "(no response) — both work."))
     print(_dim("  Reserved first paths: /vmess /vless /trojan /ss /ssh-ws /ovpn-ws. On 80/443, a first line exactly PRI * HTTP/2.0 goes to gRPC, not SSH."))
     print(_dim("  Same any-payload works for OpenVPN too "
                "(443/80); /ovpn-ws is real WebSocket framing."))
-    print(_dim('  ' + 'While on OpenVPN, some apps block the server domain/IP. Use the tunnel gateway: TCP profile 10.8.0.1 · UDP profile 10.9.0.1.'))
-    print(_dim('  ' + 'SSH while on OpenVPN: gateway above, ports 22 / 109 / 143.'))
     url = download_url(state)
     if url:
         try:
@@ -3094,6 +3163,13 @@ def show_ssh(state, acct, password=None, created=False):
         print(url)
         print(url + "client-udp.ovpn")
         print(url + "client-tcp.ovpn")
+        print(url + "client-443.ovpn")
+        print(url + "client-80.ovpn")
+        print("OpenVPN 443 payload (TLS ON, SNI " + state["domain"]
+              + " or your bug host):")
+        print(openvpn_payload(state["domain"], 443))
+        print("OpenVPN 80 payload (TLS OFF / plain):")
+        print(openvpn_payload(state["domain"], 80))
 
 
 def show_hysteria(state, acct, created=False):
@@ -3434,11 +3510,46 @@ def _auto_reenable(kind, acct, was_over_quota=False, was_expired=False,
     return f"re-enabled {kind} {acct['name']} (was disabled: {reason})"
 
 
+def _ssh_set_locked(name, locked):
+    """Lock/unlock the system password, exactly, however it got there.
+
+    usermod -L prefixes "!" to the shadow hash and -U removes ONE
+    "!". Locking an already locked account (quota disable, then an
+    operator lock, say) stacks "!!", and a single -U on renew/unlock
+    then left the password still locked while state said enabled --
+    the user saw "incorrect username or password" on an account the
+    panel showed as fine. So read the field, normalise it to exactly
+    one "!" when locked and none when not, and write it back through
+    chpasswd's stdin (never argv, where the hash would show in ps).
+    Falls back to usermod when shadow cannot be read or has no hash
+    to normalise (a "*" no-password field is left exactly as found).
+    """
+    try:
+        with open(SHADOW_PATH, encoding="utf-8") as fh:
+            field = None
+            for line in fh:
+                parts = line.rstrip("\n").split(":")
+                if len(parts) > 1 and parts[0] == name:
+                    field = parts[1]
+                    break
+    except OSError:
+        field = None
+    if field and field not in ("*", "!", "!!", "x"):
+        bare = field.lstrip("!")
+        if bare and bare != "*":
+            wanted = ("!" + bare) if locked else bare
+            if wanted != field:
+                system_run(["chpasswd", "-e"],
+                           input=f"{name}:{wanted}\n", text=True,
+                           check=False)
+            return
+    system_run(["usermod", "-L" if locked else "-U", name], check=False)
+
+
 def _apply_account_change(state, kind, acct):
     """Push one account's enabled state to its daemon."""
     if kind == "ssh":
-        system_run(["usermod", "-L" if acct.get("disabled") else "-U",
-                    acct["name"]], check=False)
+        _ssh_set_locked(acct["name"], bool(acct.get("disabled")))
     elif kind == "hysteria":
         render_hysteria(state)
     else:
@@ -3454,12 +3565,26 @@ def renew(state, kind, name, days, reset_usage=False):
     start = max(datetime.date.today(),
                 datetime.date.fromisoformat(acct["expiry"]))
     acct["expiry"] = expiry_date(days, start=start)
-    if reset_usage:
+    # Renewing an account that already expired or already used its
+    # whole quota starts a new period, so its usage resets with it
+    # whether or not the caller remembered to ask. Without this the
+    # account stayed disabled for quota after a days-only renew --
+    # Telegram, OpenVPN and DNSTT renew never even ask about usage --
+    # and the user just saw "incorrect username or password" until
+    # the account was deleted and recreated. An early renew of a live
+    # account keeps its usage unless reset was asked for.
+    auto_reset = (was_exp or was_over) and not reset_usage
+    if reset_usage or auto_reset:
         acct["used_bytes"] = 0
         # last_counter is deliberately kept: it is the Xray counter value
         # already accounted for, so the next delta starts from there.
         # Hysteria counters are read with clear=1 and have no such value.
     note = _auto_reenable(kind, acct, was_over, was_exp)
+    if auto_reset:
+        reset_note = ("usage reset (renewed after "
+                      + ("expiry" if was_exp else "quota was used up")
+                      + ")")
+        note = reset_note + ("; " + note if note else "")
     if kind == "ssh":
         system_run(["usermod", "-e", acct["expiry"], name], check=False)
         _apply_account_change(state, kind, acct)
@@ -3518,7 +3643,7 @@ def unlock(state, kind, name, reset_usage=False):
         acct["used_bytes"] = 0
     save_state(state)
     if kind == "ssh":
-        system_run(["usermod", "-U", name], check=False)
+        _ssh_set_locked(name, False)
     elif kind == "hysteria":
         render_hysteria(state)
     else:
@@ -4175,7 +4300,7 @@ def _ssh_quota_actions(state, sessions=None):
                       f"{format_bytes(acct['quota_bytes'])}")
             acct["disabled"] = True
             acct["disabled_reason"] = reason
-            system_run(["usermod", "-L", acct["name"]], check=False)
+            _ssh_set_locked(acct["name"], True)
             for pid, _s, _c in (sessions or {}).get(acct["name"], ()):
                 _terminate(pid)
             actions.append(f"disabled ssh {acct['name']}: {reason}")
@@ -6924,7 +7049,7 @@ def lock(state, kind, name):
     acct["disabled_reason"] = "locked by operator"
     save_state(state)
     if kind == "ssh":
-        system_run(["usermod", "-L", name], check=False)
+        _ssh_set_locked(name, True)
         for pid, _s, _c in ssh_sessions().get(name, ()):
             _terminate(pid)
     elif kind == "hysteria":

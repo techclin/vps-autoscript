@@ -721,7 +721,7 @@ class InstallerMarker(Base):
     def test_marker_only_after_verification_and_version_once(self):
         source = (ROOT / "install.sh").read_text()
         self.assertEqual(re.findall(r'(?m)^SCRIPT_VERSION="([^"]+)"$',
-                                    source), ["1.0.8"])
+                                    source), ["1.0.9"])
         self.assertEqual(re.findall(r'(?m)^SCRIPT_EDITION="([^"]+)"$',
                                     source), ["vps-autoscript"])
         failed = source.index("verification failed above")

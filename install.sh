@@ -3,7 +3,7 @@
 # VPS tunnel installer.
 #
 # No script password, no licence or IP check, no phone-home, no mystery
-# blobs. Ubuntu distro packages, the official XTLS Xray installer, the
+# blobs. Ubuntu distro packages, the official Xray release binary pinned by version and sha256, the
 # official Hysteria2 release binary pinned by version and sha256, and
 # DNSTT built here from its pinned upstream commit. The pieces Ubuntu
 # does not package (a badvpn-udpgw compatible UDP gateway and the UDP 53
@@ -52,7 +52,7 @@ set -Eeuo pipefail
 # bump it with CHANGELOG.md, never reuse a version, and add the exact
 # code commit and this file's hash to versions.json after pushing.
 SCRIPT_EDITION="vps-autoscript"
-SCRIPT_VERSION="1.0.8"
+SCRIPT_VERSION="1.0.9"
 # Display name only; SCRIPT_EDITION stays the internal id in the marker
 # and every update/rollback check. manage.py holds the same words for
 # the terminal and Telegram; this copy exists because the installer
@@ -62,9 +62,9 @@ REPO_RAW="${VPS_AUTOSCRIPT_RAW:-https://raw.githubusercontent.com/techclin/vps-a
 # sha256 of the component files in this repo; update these in the same
 # commit whenever manage.py, ssh_ws_proxy.py, ssh_payload_proxy.py,
 # telegram_bot.py, udp53_mux.py, socks5_proxy.py or openvpn_dns.py changes.
-MANAGE_SHA256="9ef7441aa8167dbaffa8f5577286efc6dd9d6326d520945573fb42fbf448666d"
+MANAGE_SHA256="cce518366f5669a362ff508b633f8181f1891ddabe9e619956989f7460f10bd3"
 WS_SHA256="6cc655106eb292e8b0da00cbe2f38b770f16bd80c10bc675a6562db5a3d0714a"
-TELEGRAM_SHA256="f48bcdd00364bd928f7167cfe1fcdaa6438ef020431a5789b882888e7586418a"
+TELEGRAM_SHA256="9d774715ea5ff4ba97e5c68183593f489ac7c2e88ff70787ea4749da32c4ed19"
 UDP53_SHA256="978c4dcd8d35fd330e22f2773d924d8dc250123b014fd6ba1c56492ac32547b7"
 PAYLOAD_SHA256="2bf0b559a8ebc35d5d7ba555f9d537b47302e68a2d2f87ed789c06a2227b8108"
 SOCKS_SHA256="ec1dd040780f4233b72470b4fe2569570ff4feb84ad6a05cc7dd110ae5b36d9b"
@@ -77,6 +77,24 @@ OPENVPN_DNS_SHA256="4e8d334a61b06e790dcc56b52dbf07e97949788ada63dd53a711526571a6
 HYSTERIA_VERSION="v2.14.1"
 HYSTERIA_URL="https://github.com/HyNetworks/hysteria/releases/download/app/v2.14.1/hysteria-linux-amd64"
 HYSTERIA_SHA256="365d2ad2c8c3c5318930ed85f9ed2c204154af4159da327d44253f66fc200115"
+
+# Xray-core, pinned exactly like Hysteria2. The official XTLS
+# installer is deliberately NOT run any more: it installs whatever
+# upstream released that day, and a future Xray removing a transport
+# or outbound this script renders would break fresh installs and
+# updates the same day. The official release zip is downloaded to a
+# temp file, hash-checked against the pin below (which matches
+# upstream's own .dgst for the asset), and the binary and geo data
+# inside are hash-checked again before any of them is renamed into
+# place, so a cut or swapped download leaves the installed Xray
+# byte-identical. Bump version and all four hashes together, only
+# after the new release has passed a fresh-install traffic test.
+XRAY_VERSION="v26.12.22"
+XRAY_URL="https://github.com/XTLS/Xray-core/releases/download/v26.12.22/Xray-linux-64.zip"
+XRAY_ZIP_SHA256="70d9c5eaee8950b117c1a00ee118ae1e65d3bfd4217c7447a4b37b0cb9d7d34e"
+XRAY_BIN_SHA256="1c5640ac2686869b34620ced0677c46482279bd371fb290dc4bade4a5fec7fcd"
+XRAY_GEOIP_SHA256="0e5380f9386523be10408024796895cf020c723f5983beb16776ea6db697ed6a"
+XRAY_GEOSITE_SHA256="4abb2103fb786456108124e82271ea99ca6f9dd109937f33e7181da614f295ba"
 # DNSTT by David Fifield (CC0 / public domain), built from source here:
 # the tag is what is cloned and the commit is what is verified, so a
 # moved tag cannot slip different code in.
@@ -231,6 +249,27 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ $EUID -eq 0 ]] || die "run as root"
+
+# OS and architecture are checked before anything is written -- no
+# state/lib directories, no install log -- so a refusal really does
+# leave the box exactly as found. One OS check, from ID + VERSION_ID
+# (never the pretty name, so point releases like 22.04.5 still match
+# 22.04). x86_64 only: the Hysteria2 binary above is pinned by hash
+# for amd64; shipping an unverified arm64 hash, or silently skipping
+# Hysteria2/DNSTT while the menu, checks and summary still expect
+# them, would both be worse than refusing.
+# shellcheck disable=SC1091
+source /etc/os-release
+OS_ID="${ID:-}"
+OS_VERSION="${VERSION_ID:-}"
+case "$OS_ID:$OS_VERSION" in
+    ubuntu:20.04|ubuntu:22.04|ubuntu:24.04|ubuntu:26.04|debian:10|debian:11|debian:12|debian:13) ;;
+    *) die "unsupported OS: ${PRETTY_NAME:-unknown}. This supports Ubuntu 20.04, 22.04, 24.04 and 26.04 and Debian 10, 11, 12 and 13 only; refusing cleanly instead of half-installing." ;;
+esac
+if [[ "$(uname -m)" != "x86_64" ]]; then
+    die "unsupported architecture: $(uname -m). This supports x86_64 only (the pinned Hysteria2 binary is amd64); nothing has been changed."
+fi
+
 mkdir -p "$(dirname "$LOG_FILE")" "$STATE_DIR" "$LIB_DIR"
 # 0751: nginx workers may traverse to the downloads directory (which has
 # its own group), but nobody can list the state directory, and the state
@@ -240,31 +279,11 @@ exec > >(tee -a "$LOG_FILE") 2>&1
 print_header
 step "Checking server and domain"
 
-# --- One OS check, from ID + VERSION_ID (never the pretty name, so point
-# --- releases like 22.04.5 still match 22.04) ---------------------------
-# shellcheck disable=SC1091
-source /etc/os-release
-OS_ID="${ID:-}"
-OS_VERSION="${VERSION_ID:-}"
-case "$OS_ID:$OS_VERSION" in
-    ubuntu:20.04|ubuntu:22.04|ubuntu:24.04|ubuntu:26.04|debian:10|debian:11|debian:12|debian:13) ;;
-    *) die "unsupported OS: ${PRETTY_NAME:-unknown}. This supports Ubuntu 20.04, 22.04, 24.04 and 26.04 and Debian 10, 11, 12 and 13 only; refusing cleanly instead of half-installing." ;;
-esac
 log "${PRETTY_NAME} confirmed (version $OS_VERSION)"
 case "$OS_ID:$OS_VERSION" in
     ubuntu:20.04|debian:10|debian:11)
         warn "${PRETTY_NAME} is end-of-life or near it: it no longer gets regular security updates. The install works, but a newer OS is the safer home for a tunnel server." ;;
 esac
-
-# x86_64 only, said before the domain is even asked for and before any
-# package or config is touched. The Hysteria2 binary above is pinned by
-# hash for amd64; shipping an unverified arm64 hash, or silently
-# skipping Hysteria2/DNSTT while the menu, checks and summary still
-# expect them, would both be worse than refusing. An existing install
-# on another architecture is left running exactly as found.
-if [[ "$(uname -m)" != "x86_64" ]]; then
-    die "unsupported architecture: $(uname -m). This supports x86_64 only (the pinned Hysteria2 binary is amd64); nothing has been changed."
-fi
 
 # No editing the install command: with no arguments the domain is asked
 # for here, on the terminal even though installer output is being logged.
@@ -923,33 +942,163 @@ systemctl reset-failed dropbear >/dev/null 2>&1 || true
 systemctl enable --now dropbear
 systemctl restart dropbear
 
-# --- Xray: official XTLS installer, verified download. Done before TLS
-# --- so the state file (which names the domain) already exists when the
-# --- certbot deploy hook first runs; every Xray inbound is plain
-# --- loopback or Shadowsocks, so none of them needs a certificate. ------
-step "Installing Xray (official XTLS installer)"
-XRAY_INSTALLER="$(mktemp)"
-# Upstream is deliberately unpinned (the official installer, latest
-# release), so there is no hash to check; what can be checked is that
-# the download finished, is not empty and is whole enough to parse,
-# before any of it runs. A download cut halfway stops here and the
-# installed Xray, if any, is never touched.
-if ! curl -fsSL https://github.com/XTLS/Xray-install/raw/main/install-release.sh -o "$XRAY_INSTALLER"; then
-    rm -f "$XRAY_INSTALLER"
-    die "Xray installer download failed: https://github.com/XTLS/Xray-install/raw/main/install-release.sh; the installed Xray was left unchanged"
+# --- Xray: pinned official release, hash-verified, atomic swap. Done
+# --- before TLS so the state file (which names the domain) already
+# --- exists when the certbot deploy hook first runs; every Xray
+# --- inbound is plain loopback or Shadowsocks, so none of them needs
+# --- a certificate. The unit, user and paths below are the official
+# --- installer's own layout, kept so existing boxes see no move. ----
+step "Installing Xray $XRAY_VERSION (pinned)"
+sha256_of() { sha256sum "$1" | awk '{print $1}'; }
+# The service user and layout the official installer creates.
+if ! id xray >/dev/null 2>&1; then
+    if command -v systemd-sysusers >/dev/null 2>&1; then
+        systemd-sysusers - <<'EOF'
+u xray - "Xray" /var/empty
+EOF
+    else
+        useradd --system --no-create-home --home-dir /var/empty \
+            --shell /usr/sbin/nologin xray
+    fi
 fi
-if [[ ! -s "$XRAY_INSTALLER" ]]; then
-    rm -f "$XRAY_INSTALLER"
-    die "Xray installer downloaded empty; the installed Xray was left unchanged"
+[[ "$(id -u xray)" -ne 0 && "$(id -g xray)" -ne 0 ]] \
+    || die "the xray user and its primary group must be non-root"
+install -d -m 755 -o xray -g xray /usr/local/share/xray
+install -d -m 750 -o root -g xray /usr/local/etc/xray
+if [[ ! -e /usr/local/etc/xray/config.json ]]; then
+    printf '{}
+' > /usr/local/etc/xray/config.json
+    chown root:xray /usr/local/etc/xray/config.json
+    chmod 640 /usr/local/etc/xray/config.json
 fi
-if ! bash -n "$XRAY_INSTALLER"; then
-    rm -f "$XRAY_INSTALLER"
-    die "Xray installer downloaded incomplete or invalid (bash syntax check failed, see above); the installed Xray was left unchanged"
+install -d -m 700 -o xray -g xray /var/log/xray
+if [[ -x /usr/local/bin/xray \
+        && "$(sha256_of /usr/local/bin/xray)" == "$XRAY_BIN_SHA256" \
+        && -s /usr/local/share/xray/geoip.dat \
+        && "$(sha256_of /usr/local/share/xray/geoip.dat)" == "$XRAY_GEOIP_SHA256" \
+        && -s /usr/local/share/xray/geosite.dat \
+        && "$(sha256_of /usr/local/share/xray/geosite.dat)" == "$XRAY_GEOSITE_SHA256" ]]; then
+    log "Xray $XRAY_VERSION already present and hash-verified; not downloading it again"
+else
+    XRAY_TMP="$(mktemp -d)"
+    if ! curl -fsSL --retry 3 "$XRAY_URL" -o "$XRAY_TMP/Xray-linux-64.zip"; then
+        rm -rf "$XRAY_TMP"
+        die "Xray $XRAY_VERSION download failed: $XRAY_URL -- check the network and rerun the same install command; the installed Xray was left unchanged"
+    fi
+    if [[ ! -s "$XRAY_TMP/Xray-linux-64.zip" \
+            || "$(sha256_of "$XRAY_TMP/Xray-linux-64.zip")" != "$XRAY_ZIP_SHA256" ]]; then
+        rm -rf "$XRAY_TMP"
+        die "Xray $XRAY_VERSION hash mismatch against the pinned sha256; refusing it, the installed Xray was left unchanged"
+    fi
+    if ! unzip -q -o "$XRAY_TMP/Xray-linux-64.zip" \
+            xray geoip.dat geosite.dat -d "$XRAY_TMP"; then
+        rm -rf "$XRAY_TMP"
+        die "Xray $XRAY_VERSION hash mismatch against the pinned sha256; refusing it, the installed Xray was left unchanged"
+    fi
+    if [[ "$(sha256_of "$XRAY_TMP/xray")" != "$XRAY_BIN_SHA256" \
+            || "$(sha256_of "$XRAY_TMP/geoip.dat")" != "$XRAY_GEOIP_SHA256" \
+            || "$(sha256_of "$XRAY_TMP/geosite.dat")" != "$XRAY_GEOSITE_SHA256" ]]; then
+        rm -rf "$XRAY_TMP"
+        die "Xray $XRAY_VERSION hash mismatch against the pinned sha256; refusing it, the installed Xray was left unchanged"
+    fi
+    chmod 755 "$XRAY_TMP/xray"
+    # The candidate must run and report the pinned version before it
+    # replaces anything live.
+    XRAY_CANDIDATE_VERSION="$("$XRAY_TMP/xray" version | awk 'NR == 1')"
+    case "$XRAY_CANDIDATE_VERSION" in
+        "Xray ${XRAY_VERSION#v} "*) ;;
+        *) rm -rf "$XRAY_TMP"
+        die "Xray $XRAY_VERSION hash mismatch against the pinned sha256; refusing it, the installed Xray was left unchanged"
+            ;;
+    esac
+    # Rename, never truncate in place: a rerun may be replacing the
+    # binary a running daemon is executing. Temp files sit in the
+    # destination directories so each rename is atomic.
+    XRAY_BIN_TMP="$(mktemp /usr/local/bin/.xray.XXXXXX)"
+    cp "$XRAY_TMP/xray" "$XRAY_BIN_TMP"
+    chmod 755 "$XRAY_BIN_TMP"
+    mv "$XRAY_BIN_TMP" /usr/local/bin/xray
+    for geo in geoip.dat geosite.dat; do
+        GEO_TMP="$(mktemp "/usr/local/share/xray/.$geo.XXXXXX")"
+        cp "$XRAY_TMP/$geo" "$GEO_TMP"
+        chown xray:xray "$GEO_TMP"
+        chmod 644 "$GEO_TMP"
+        mv "$GEO_TMP" "/usr/local/share/xray/$geo"
+    done
+    rm -rf "$XRAY_TMP"
 fi
-bash "$XRAY_INSTALLER" install
-rm -f "$XRAY_INSTALLER"
-[[ -x /usr/local/bin/xray ]] || die "Xray binary missing after official install"
+[[ -x /usr/local/bin/xray ]] || die "Xray binary missing after pinned install"
 /usr/local/bin/xray version | awk 'NR == 1'  # not head: pipefail+SIGPIPE
+# The official installer's units, rewritten every run exactly as it
+# rewrote them, drop-ins included, so a stale confdir drop-in from
+# some other install cannot point the service at another config.
+install -d -m 755 /etc/systemd/system/xray.service.d
+install -d -m 755 /etc/systemd/system/xray@.service.d
+cat > /etc/systemd/system/xray.service <<'EOF'
+[Unit]
+Description=Xray Service
+Documentation=https://xtls.github.io/
+After=network.target nss-lookup.target
+
+[Service]
+User=xray
+Group=xray
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
+NoNewPrivileges=yes
+UMask=0077
+ExecStart=/usr/local/bin/xray run -config /usr/local/etc/xray/config.json
+Restart=on-failure
+RestartPreventExitStatus=23
+LimitNPROC=10000
+LimitNOFILE=1000000
+RuntimeDirectory=xray
+RuntimeDirectoryMode=0755
+
+[Install]
+WantedBy=multi-user.target
+EOF
+cat > /etc/systemd/system/xray@.service <<'EOF'
+[Unit]
+Description=Xray Service
+Documentation=https://xtls.github.io/
+After=network.target nss-lookup.target
+
+[Service]
+User=xray
+Group=xray
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
+NoNewPrivileges=yes
+UMask=0077
+ExecStart=/usr/local/bin/xray run -config /usr/local/etc/xray/%i.json
+Restart=on-failure
+RestartPreventExitStatus=23
+LimitNPROC=10000
+LimitNOFILE=1000000
+RuntimeDirectory=xray-%i
+RuntimeDirectoryMode=0755
+
+[Install]
+WantedBy=multi-user.target
+EOF
+chmod 644 /etc/systemd/system/xray.service /etc/systemd/system/xray@.service
+for dropin in /etc/systemd/system/xray.service.d/10-donot_touch_single_conf.conf \
+        /etc/systemd/system/xray@.service.d/10-donot_touch_single_conf.conf; do
+    case "$dropin" in
+        *xray@*) conf=/usr/local/etc/xray/%i.json ;;
+        *) conf=/usr/local/etc/xray/config.json ;;
+    esac
+    printf '[Service]
+ExecStart=
+ExecStart=/usr/local/bin/xray run -config %s
+' \
+        "$conf" > "$dropin"
+    chmod 644 "$dropin"
+done
+rm -f /etc/systemd/system/xray.service.d/10-donot_touch_multi_conf.conf \
+    /etc/systemd/system/xray@.service.d/10-donot_touch_multi_conf.conf
+systemctl daemon-reload
 
 # The access log the limit enforcer reads lives here, so the directory
 # must be writable by whoever the xray unit actually runs as.
@@ -2222,7 +2371,6 @@ chmod 755 "$LIB_DIR/slowdns-setup.sh"
 # the menu renders names the certificate and the accounts.
 step "Installing Hysteria2 $HYSTERIA_VERSION, the UDP 53 multiplexer and DNSTT"
 
-sha256_of() { sha256sum "$1" | awk '{print $1}'; }
 
 if [[ -s "$LIB_DIR/hysteria" && "$(sha256_of "$LIB_DIR/hysteria")" == "$HYSTERIA_SHA256" ]]; then
     log "Hysteria2 $HYSTERIA_VERSION already present and hash-verified; not downloading it again"
@@ -2788,6 +2936,11 @@ if [[ -n "$DANTE_PKG" ]]; then
     check_cmd "danted config" danted -V -f /etc/danted.conf
 else
     check_cmd "socks5 proxy" python3 -c 'import sys; compile(open(sys.argv[1], "rb").read(), sys.argv[1], "exec")' "$LIB_DIR/socks5_proxy.py"
+fi
+if [[ -x /usr/local/bin/xray && "$(sha256_of /usr/local/bin/xray)" == "$XRAY_BIN_SHA256" ]]; then
+    printf '  ok      Xray %s binary, pinned hash\n' "$XRAY_VERSION"
+else
+    printf '  FAILED  Xray binary missing or not the pinned %s\n' "$XRAY_VERSION"; FAILED=1
 fi
 if [[ -s /usr/local/etc/xray/config.json ]]; then
     check_cmd "xray config" /usr/local/bin/xray run -test -config /usr/local/etc/xray/config.json

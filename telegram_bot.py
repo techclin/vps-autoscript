@@ -2075,13 +2075,18 @@ class Panel:
                 "🛡 OpenVPN <code>TCP+UDP 1194</code> · SOCKS5 "
                 "<code>1080</code>",
                 "📦 UDP gw <code>7100 / 7200 / 7300</code>",
-                'While on OpenVPN, some apps block the server domain/IP. Use the tunnel gateway: TCP profile 10.8.0.1 · UDP profile 10.9.0.1.',
-                'SSH while on OpenVPN: gateway above, ports 22 / 109 / 143.',
+                f"✨ SSH-WS 443 payload (TLS ON, SNI {esc(domain)} or your bug host) <code>{esc(mg.ssh_ws_payload(domain))}</code>",
+                f"✨ SSH-WS 80 payload (TLS OFF / plain) <code>{esc(mg.ssh_ws_payload(domain))}</code>",
+                f"🧩 SSH any-payload (443 TLS / 80 plain) <code>{esc(mg.ssh_any_payload(domain))}</code>",
+                f"🛡 OpenVPN 443 payload (TLS ON, SNI {esc(domain)} or your bug host) <code>{esc(mg.openvpn_payload(domain, 443))}</code>",
+                f"🛡 OpenVPN 80 payload (TLS OFF / plain) <code>{esc(mg.openvpn_payload(domain, 80))}</code>",
             ]
             url = mg.download_url(state)
             if url:
                 links = [("OpenVPN UDP", url + "client-udp.ovpn"),
-                         ("OpenVPN TCP", url + "client-tcp.ovpn")]
+                         ("OpenVPN TCP", url + "client-tcp.ovpn"),
+                         ("OpenVPN 443 profile", url + "client-443.ovpn"),
+                         ("OpenVPN 80 profile", url + "client-80.ovpn")]
         elif proto == "hysteria":
             lines += [
                 f"🔑 Password <code>{esc(acct['secret'])}</code>",
@@ -2517,8 +2522,13 @@ class Panel:
             lines = ["🛡 <b>OpenVPN client files</b>", "",
                      "<b>UDP</b>", f"<code>{esc(url)}client-udp.ovpn</code>",
                      "", "<b>TCP</b>",
-                     f"<code>{esc(url)}client-tcp.ovpn</code>"]
-        lines += ["", 'While on OpenVPN, some apps block the server domain/IP. Use the tunnel gateway: TCP profile 10.8.0.1 · UDP profile 10.9.0.1.', 'SSH while on OpenVPN: gateway above, ports 22 / 109 / 143.']
+                     f"<code>{esc(url)}client-tcp.ovpn</code>",
+                     "", "<b>443</b>",
+                     f"<code>{esc(url)}client-443.ovpn</code>",
+                     f"🛡 OpenVPN 443 payload (TLS ON, SNI {esc(state['domain'])} or your bug host) <code>{esc(self.mg.openvpn_payload(state['domain'], 443))}</code>",
+                     "", "<b>80</b>",
+                     f"<code>{esc(url)}client-80.ovpn</code>",
+                     f"🛡 OpenVPN 80 payload (TLS OFF / plain) <code>{esc(self.mg.openvpn_payload(state['domain'], 80))}</code>"]
         return fit(lines), kb([btn("⬅️ OpenVPN", "p|openvpn")])
 
     def backup_screen(self, tool_id=None):

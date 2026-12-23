@@ -144,19 +144,24 @@ class InstallerContract(unittest.TestCase):
         self.assertEqual(
             sum(net.num_addresses for net in nets), 2**32 - 1)
 
-class GatewayAccessNote(unittest.TestCase):
-    """Some injector apps drop ALL traffic to the server's own
-    public IP while connected (panel and SSH alike, zero hits
-    server-side). The tunnel gateway always answers, so every
-    surface must show it."""
+class NoGatewayExplanation(unittest.TestCase):
+    """Clinton removed the tunnel-gateway explanation from every
+    card/screen (2026-12-23); the underlying DNS/route code stays.
+    The 443/80 .ovpn profiles and their payloads replace it."""
 
-    def test_gateway_note_on_all_surfaces(self):
-        for name in ("manage.py", "telegram_bot.py"):
+    def test_no_gateway_text_and_profiles_shown(self):
+        names = ["manage.py", "telegram_bot.py"]
+        if (ROOT / "web_panel.py").exists():
+            names.append("web_panel.py")
+        for name in names:
             text = (ROOT / name).read_text(encoding="utf-8")
-            self.assertIn("TCP profile 10.8.0.1", text, name)
-            self.assertIn("UDP profile 10.9.0.1", text, name)
-            self.assertIn("SSH while on OpenVPN", text, name)
+            self.assertNotIn("While on OpenVPN", text, name)
             self.assertNotIn("Panel while on OpenVPN", text, name)
+            self.assertNotIn("SSH while on OpenVPN", text, name)
+            self.assertNotIn("https://10.8.0.1:2083", text, name)
+            self.assertIn("client-443.ovpn", text, name)
+            self.assertIn("client-80.ovpn", text, name)
+            self.assertIn("openvpn_payload", text, name)
 
 
 if __name__ == "__main__":
