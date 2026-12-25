@@ -94,7 +94,7 @@ class Base(unittest.TestCase):
     def script_specs(self):
         return ([f"{p}/tcp" for p in manage.SCRIPT_PUBLIC_TCP]
                 + [f"{p}/udp" for p in manage.SCRIPT_PUBLIC_UDP]
-                + ["20000:30000/udp"])
+                + ["20000:30000/udp", "40000:40999/udp"])
 
 
 class Backend(Base):
@@ -540,8 +540,9 @@ class InstallerAndGuards(unittest.TestCase):
         self.assertIn("systemctl enable --now fail2ban", INSTALL)
         self.assertIn("ignoreip = 127.0.0.1/8 ::1", INSTALL)
         self.assertIn('chain = "VPS-SOCKS-LIMIT"', MANAGE)
+        self.assertIn('for port in ("1080", "1081", "3128")', MANAGE)
         self.assertIn('run("-I", "INPUT", "1", "-p", "tcp", "--dport", '
-                      '"1080", "-j", chain)', MANAGE)
+                      'port, "-j", chain)', MANAGE)
         self.assertIn('"-j", "DROP")', MANAGE)
 
     def test_danted_log_is_logrotate_readable(self):
@@ -689,11 +690,11 @@ class Release(unittest.TestCase):
     def test_version_changelog_readme_and_manifest(self):
         self.assertEqual(
             re.findall(r'(?m)^SCRIPT_VERSION="([^"]+)"$', INSTALL),
-            ["1.0.9"])
+            ["1.0.10"])
         manifest = json.loads((ROOT / "versions.json").read_text())
         self.assertIn([v["version"] for v in manifest["versions"]],
-                      (["1.0.0", "1.0.1", "1.0.2", "1.0.3", "1.0.4", "1.0.5", "1.0.6", "1.0.7", "1.0.8"],
-                       ["1.0.0", "1.0.1", "1.0.2", "1.0.3", "1.0.4", "1.0.5", "1.0.6", "1.0.7", "1.0.8", "1.0.9"]))
+                      (["1.0.0", "1.0.1", "1.0.2", "1.0.3", "1.0.4", "1.0.5", "1.0.6", "1.0.7", "1.0.8", "1.0.9"],
+                       ["1.0.0", "1.0.1", "1.0.2", "1.0.3", "1.0.4", "1.0.5", "1.0.6", "1.0.7", "1.0.8", "1.0.9", "1.0.10"]))
         changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
         self.assertRegex(changelog, r"(?m)^## v?1\.0\.3$")
         self.assertIn("All ports are open by default, TCP and UDP",

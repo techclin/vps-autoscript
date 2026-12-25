@@ -300,8 +300,8 @@ OPTIONAL_SERVICES = ["stunnel4", "stunnel", "vps-autoscript-stunnel",
                      "vps-autoscript-backup.timer",
                      "vps-autoscript-autobackup.timer", "iodine",
                      "vps-autoscript-slowdns", "udp-custom", DNSTT_UNIT]
-EXPECTED_TCP_PORTS = [22, 80, 109, 143, 443, 445, 777, 1080, 1194, 2053, 2087,
-                      2096, 2222, 2223, 8080, 8388, 8443, 8880]
+EXPECTED_TCP_PORTS = [22, 80, 109, 143, 443, 445, 777, 1080, 1081, 1194, 2053, 2087,
+                      2096, 2222, 2223, 3128, 8080, 8388, 8443, 8880]
 NAME_RE = re.compile(r"^[a-z_][a-z0-9_-]{1,30}$")
 DOMAIN_RE = re.compile(
     r"^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?"
@@ -1825,7 +1825,8 @@ _STATUS_GROUPS = [
      tuple(("tcp", n) for n in (7100, 7200, 7300)), ()),
     ("SSH-SSL", (), ("vps-autoscript-stunnel", "stunnel4", "stunnel"),
      (("tcp", 445), ("tcp", 777)), ()),
-    ("SOCKS5", ("danted",), (), (("tcp", 1080),), ()),
+    ("Proxy", ("danted", "vps-autoscript-proxy"), (),
+     (("tcp", 1080), ("tcp", 1081), ("tcp", 3128)), ()),
     # No client port: the control socket proves fail2ban is serving, and
     # vnStat's database proves its daemon has somewhere live to record.
     ("Fail2ban", ("fail2ban",), (), (), ("/run/fail2ban/fail2ban.sock",)),
@@ -3083,7 +3084,8 @@ def show_xray(state, acct, created=False):
         ("WS path", spec["path"]),
     ]
     if spec["grpc_service"]:
-        pairs.append(("gRPC", f"443 TLS / 80 / 2053 TLS  ·  service {spec['grpc_service']}"))
+        pairs.append(("gRPC", "443 TLS · 80 · 2053 TLS"))
+        pairs.append(("↳ service", spec["grpc_service"]))
     pairs += [
         ("TLS ports", "443 / 8443 / 2096 / 2087"),
         ("Plain ports", "80 / 8080 / 8880"),
@@ -3124,9 +3126,11 @@ def show_ssh(state, acct, password=None, created=False):
         ("WS path", "/ssh-ws  (real WebSocket framing)"),
         ("Any payload", "YES — any method/path/Host; 101 or no-response, both work"),
         ("Host / SNI", f"{domain}  (or any value, payload mode)"),
-        ("OpenVPN", "TCP + UDP 1194  ·  WS /ovpn-ws  ·  any-payload 443/80"),
+        ("OpenVPN", "TCP + UDP 1194  ·  443 TLS  ·  80 plain  ·  WS /ovpn-ws"),
+        ("SOCKS5", "1080 TCP+UDP  (same username/password)"),
+        ("SOCKS4", "1081  (userid: username:password)"),
+        ("HTTP proxy", "3128  (same username/password, APN/browser)"),
         ("UDP gateway", "127.0.0.1:7100 / 7200 / 7300  (in tunnel)"),
-        ("SOCKS5", "1080  (same username/password)"),
         (None, None),
         ("Session limit", str(acct["ip_limit"]) if acct.get("ip_limit")
          else "unlimited"),
@@ -3444,6 +3448,7 @@ def delete(state, kind, name):
     kind = normalize_kind(kind)
     acct = find_account(state, kind, name)  # state-only: never guess a user
     if kind == "ssh":
+        kill_ssh_account_sessions(state, name)
         system_run(["userdel", name], check=False)
         state["ssh"].remove(acct)
         save_state(state)
@@ -4220,8 +4225,13 @@ def _terminate(pid):
 # 2223, so they are
 # counted too (SSH bytes, not DNS/TLS overhead). Forwarded destination
 # sockets are deliberately ignored, or every byte would count twice.
-# OpenVPN and SOCKS5 share the login but not an SSH socket, so they are
-# NOT counted; the cards and README say so.
+# OpenVPN and SOCKS5 share the same login and the same quota: OpenVPN
+# status-version 2 reports per-client bytes received/sent, and each
+# SOCKS5 client-facing TCP socket on 1080 reports tcp_info bytes,
+# attributed to the account by the source ip:port in the Dante/python
+# connect log. Only client-facing sockets count, never the forwarded
+# destination socket, so no byte is counted twice. SOCKS5 UDP relay
+# has no tcp_info counter and is the one uncounted route.
 # The 1-second watcher samples counters, keeps per-socket baselines in a
 # small locked file, and adds only deltas to state, so a watcher restart
 # does not recount a live session and a reboot starts clean (the sockets
@@ -4289,13 +4299,521 @@ def ssh_socket_counters(sessions=None, text=None):
     return parse_ssh_socket_counters(text, sessions)
 
 
+def openvpn_counters(clients=None):
+    """{identity: (username, total bytes)} from OpenVPN status files."""
+    clients = openvpn_clients_detailed() if clients is None else clients
+    out = {}
+    for c in clients:
+        identity = (f"ovpn:{c.get('proto')}:{c.get('client_id')}:"
+                    f"{c.get('connected')}")
+        out[identity] = (c.get("user"),
+                         int(c.get("bytes_received") or 0)
+                         + int(c.get("bytes_sent") or 0))
+    return {k: v for k, v in out.items() if v[0]}
+
+
+def parse_socks_log_sessions(text):
+    """{(source ip, source port): username} from SOCKS connect lines.
+
+    Covers this script's python proxy (``username=zk 1.2.3.4:5678 ->``)
+    and Dante (``zk@1.2.3.4.5678``). Later lines win: a reused source
+    port belongs to its newest login.
+    """
+    sessions = {}
+    for line in (text or "").splitlines():
+        low = line.lower()
+        if "block" in low or not ("connect" in low or "pass" in low
+                                  or "udpassociate" in low):
+            continue
+        m = re.search(r"username=([\w.-]+)\s+"
+                      r"(\d{1,3}(?:\.\d{1,3}){3}):(\d+)\b", line)
+        if m:
+            sessions[(m.group(2), int(m.group(3)))] = m.group(1)
+            continue
+        m = re.search(r"([\w.-]+)@(\d{1,3}(?:\.\d{1,3}){3})\.(\d+)\b",
+                      line)
+        if m:
+            sessions[(m.group(2), int(m.group(3)))] = m.group(1)
+    return sessions
+
+
+def _dante_log_tail(limit=512 * 1024):
+    try:
+        with open(DANTE_LOG, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            fh.seek(max(0, fh.tell() - limit))
+            return fh.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def socks_socket_counters(text=None, log_text=None):
+    """{identity: (username, total bytes)} for live SOCKS5 TCP sockets.
+
+    Client-facing established sockets on local port 1080 only; the
+    account comes from the connect log's source ip:port. A socket the
+    log cannot name is left uncounted rather than guessed.
+    """
+    if text is None:
+        if TEST_MODE:
+            return {}
+        try:
+            text = subprocess.run(
+                ["ss", "-teinp", "state", "established"],
+                capture_output=True, text=True, timeout=5).stdout
+        except (OSError, subprocess.SubprocessError):
+            return {}
+    raw, current = {}, None
+    for line in (text or "").splitlines():
+        if "users:((" in line:
+            parts = line.split()
+            current = None
+            if len(parts) < 4:
+                continue
+            local, peer = ((parts[3], parts[4]) if parts[0].isalpha()
+                           and len(parts) > 4 else (parts[2], parts[3]))
+            try:
+                local_port = int(local.rsplit(":", 1)[1])
+                peer_ip, peer_port = peer.rsplit(":", 1)
+                peer_port = int(peer_port)
+            except (ValueError, IndexError):
+                continue
+            proto = {1080: "socks", 1081: "socks4",
+                     3128: "http"}.get(local_port)
+            if proto is None:
+                continue
+            peer_ip = peer_ip.strip("[]")
+            current = (f"{proto}-tcp:{peer_ip}:{peer_port}",
+                       peer_ip, peer_port)
+            if "bytes_sent:" not in line:
+                continue
+        if current:
+            sent = re.search(r"\bbytes_sent:(\d+)", line)
+            received = re.search(r"\bbytes_received:(\d+)", line)
+            if sent and received:
+                raw[current[0]] = (current[1], current[2],
+                                   int(sent.group(1))
+                                   + int(received.group(1)))
+                current = None
+    if not raw:
+        return {}
+    owners = parse_socks_log_sessions(
+        _dante_log_tail() if log_text is None else log_text)
+    return {identity: (owners[(ip, port)], total)
+            for identity, (ip, port, total) in raw.items()
+            if (ip, port) in owners}
+
+
+def parse_socks_udp_relays(text):
+    """{relay port: (username, client ip)} from SOCKS UDP log lines.
+
+    Dante's udpassociate connect line names no client (0.0.0.0.0), so a
+    UDP-only session was invisible in Online. Its datagram/disconnect
+    lines do name both: ``zk@203.0.113.7.58628 192.0.2.1.40012 ->``.
+    The python proxy logs ``username=zk 203.0.113.7:5678 -> 192.0.2.1:40012``.
+    """
+    relays = {}
+    for line in (text or "").splitlines():
+        if "udpassociate" not in line.lower():
+            continue
+        m = re.search(r"username=([\w.-]+)\s+"
+                      r"(\d{1,3}(?:\.\d{1,3}){3}):\d+\s+->\s+"
+                      r"\d{1,3}(?:\.\d{1,3}){3}:(\d+)\b", line)
+        if m:
+            relays[int(m.group(3))] = (m.group(1), m.group(2))
+            continue
+        m = re.search(r"([\w.-]+)@(\d{1,3}(?:\.\d{1,3}){3})\.\d+\s+"
+                      r"\d{1,3}(?:\.\d{1,3}){3}\.(\d+)\b", line)
+        if m and "udpassociate ]" in line:
+            # Closed association: never show it as a live session.
+            relays.pop(int(m.group(3)), None)
+            continue
+        if m:
+            # Associate connect line: user@0.0.0.0.0 server.relay --
+            # user and relay known, client ip comes from the socket.
+            relays[int(m.group(3))] = (
+                m.group(1),
+                "" if m.group(2) == "0.0.0.0" else m.group(2))
+    return relays
+
+
+def socks_udp_live(udp_text=None, log_text=None):
+    """Live SOCKS5 UDP associations: [{user, ip, relay_port}].
+
+    A relay socket (local port in the Dante/python relay range, peer =
+    the client) named by the log. Unnamed relays are not guessed.
+    """
+    if udp_text is None:
+        if TEST_MODE:
+            return []
+        try:
+            udp_text = subprocess.run(
+                ["ss", "-unp"], capture_output=True, text=True,
+                timeout=5).stdout
+        except (OSError, subprocess.SubprocessError):
+            return []
+    relays = parse_socks_udp_relays(
+        _dante_log_tail() if log_text is None else log_text)
+    if not relays:
+        return []
+    out = []
+    for line in (udp_text or "").splitlines():
+        if "users:((" not in line:
+            continue
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        # ss -unp omits the state column for UDP on some versions.
+        local, peer = ((parts[2], parts[3]) if parts[0].isdigit()
+                       else (parts[3], parts[4]))
+        try:
+            relay_port = int(local.rsplit(":", 1)[1])
+        except (ValueError, IndexError):
+            continue
+        if relay_port not in relays:
+            continue
+        user, ip = relays[relay_port]
+        peer_ip = peer.rsplit(":", 1)[0].strip("[]")
+        if ip and peer_ip not in ("0.0.0.0", "*", ip):
+            continue
+        out.append({"user": user, "ip": ip or peer_ip,
+                    "relay_port": relay_port})
+    return out
+
+
+def socks_row_label(row):
+    """One-line SOCKS5 session label shared by every panel.
+
+    TCP and UDP are shown separately: a torrent app keeps a UDP
+    association (DHT/peers) open even when its trackers are TCP, so a
+    lumped "N connections, UDP relay" line reads as if the tracker
+    traffic were UDP. Idle relays are hidden entirely, not marked.
+    """
+    parts = []
+    tcp = int(row.get("tcp_connections") or 0)
+    if tcp:
+        parts.append(f"TCP {tcp} connection(s), "
+                     f"{format_bytes(row.get('tcp_bytes') or 0)}")
+    if row.get("udp_ports") and not row.get("udp_idle"):
+        label = "UDP relay " + ", ".join(
+            str(p) for p in row["udp_ports"])
+        parts.append(f"{label}, {format_bytes(row.get('udp_bytes') or 0)}")
+    if not parts:
+        parts.append(f"{row['connections']} connection(s), "
+                     f"{format_bytes(row['bytes'])}")
+    return " · ".join(parts)
+
+
+def socks_live(text=None, log_text=None, udp_text=None,
+               include_idle=False):
+    """Live SOCKS5 sessions with source IPs, for Online/check-login."""
+    if text is None and TEST_MODE:
+        return []
+    counters = socks_socket_counters(text=text, log_text=log_text)
+    udp_rows = socks_udp_live(
+        udp_text=udp_text if udp_text is not None
+        else (None if text is None else ""),
+        log_text=log_text)
+    # Recover each socket's peer ip from the same ss text.
+    if text is None:
+        try:
+            text = subprocess.run(
+                ["ss", "-teinp", "state", "established"],
+                capture_output=True, text=True, timeout=5).stdout
+        except (OSError, subprocess.SubprocessError):
+            text = ""
+    peers = {}
+    for line in (text or "").splitlines():
+        if "users:((" not in line:
+            continue
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        local, peer = ((parts[3], parts[4]) if parts[0].isalpha()
+                       and len(parts) > 4 else (parts[2], parts[3]))
+        proto = {"1080": "socks", "1081": "socks4",
+                 "3128": "http"}.get(local.rsplit(":", 1)[-1])
+        if proto:
+            pip, pport = peer.rsplit(":", 1)
+            peers[f"{proto}-tcp:{pip.strip('[]')}:{pport}"] = (
+                pip.strip("[]"), "socks5" if proto == "socks" else proto)
+    # Idle TCP gets the same 5-second standard as idle UDP relays
+    # (Clinton, 2026-12-23 and again for HTTP 2026-12-25): apps hold
+    # dozens of CONNECT/keep-alive sockets open for minutes after
+    # their last byte, and counting every established socket showed
+    # "33 connections" for one phone doing nothing. The 1-second
+    # watcher stamps first sight and every byte movement; a socket
+    # with no stamp yet just opened and shows at once, one whose
+    # last movement is over 5s old hides and stops counting toward
+    # the combined limit until it speaks again. The socket itself
+    # is never killed here. include_idle still sees everything, so
+    # a locked/expired account loses even its idle sockets.
+    live = _socks_live_credited()
+    now = int(time.time())
+    grouped = {}
+    for identity, (user, total) in counters.items():
+        if not include_idle:
+            entry = live.get(identity)
+            if isinstance(entry, list) and len(entry) == 3 \
+                    and now - int(entry[2]) > 4:  # +watcher lag ~= 5s
+                continue
+        ip, route = peers.get(identity, ("", "socks5"))
+        row = grouped.setdefault((user, ip, route),
+                                 {"user": user, "ip": ip, "route": route,
+                                              "connections": 0,
+                                              "bytes": 0,
+                                              "tcp_connections": 0,
+                                              "tcp_bytes": 0,
+                                              "udp_bytes": 0,
+                                              "udp_idle": False,
+                                              "udp_ports": []})
+        row["connections"] += 1
+        row["bytes"] += int(total)
+        row["tcp_connections"] += 1
+        row["tcp_bytes"] += int(total)
+    udp_bytes = {}
+    for identity, (_user, total) in socks_udp_counters(
+            udp_rows=udp_rows).items():
+        udp_bytes[int(identity.split(":")[1])] = int(total)
+    for udp in udp_rows:
+        row = grouped.setdefault(
+            (udp["user"], udp["ip"], "socks5"),
+            {"user": udp["user"], "ip": udp["ip"], "route": "socks5",
+             "connections": 0,
+             "bytes": 0, "tcp_connections": 0, "tcp_bytes": 0,
+             "udp_bytes": 0, "udp_idle": False, "udp_ports": []})
+        if udp["relay_port"] not in row["udp_ports"]:
+            row["udp_ports"].append(udp["relay_port"])
+            row["connections"] += 1
+            row["bytes"] += udp_bytes.get(udp["relay_port"], 0)
+            row["udp_bytes"] += udp_bytes.get(udp["relay_port"], 0)
+    # Idle = relay open but no UDP bytes moved in the last 5 seconds
+    # (the watcher stamps first sight and every byte movement, and
+    # panels re-read live state on every refresh, so a stale carrier
+    # IP disappears within ~5s). Idle relays are hidden from Online
+    # and do not count toward the combined session limit; the relay
+    # itself stays open until Dante's timeout, so a torrent DHT gap
+    # is not killed, it just stops showing/counting until it speaks.
+    rows = []
+    for row in grouped.values():
+        if row["udp_ports"]:
+            stamps = []
+            for port in row["udp_ports"]:
+                entry = live.get(f"socks-udp:{port}:{row['ip']}")
+                if isinstance(entry, list) and len(entry) == 3:
+                    stamps.append(int(entry[2]))
+            row["udp_idle"] = bool(stamps) and now - max(stamps) > 4
+        row["udp_ports"].sort()
+        if row["udp_idle"] and not include_idle:
+            row["connections"] -= len(row["udp_ports"])
+            row["bytes"] -= row["udp_bytes"]
+            row["udp_ports"] = []
+            row["udp_bytes"] = 0
+            if not row["tcp_connections"]:
+                continue
+        rows.append(row)
+    return sorted(rows, key=lambda r: (r["user"], r["ip"]))
+
+
+
+_SOCKS_NFT_READY = False
+
+
+def _socks_nft_counters():
+    """{relay_port: bytes} from nftables per-relay-port counters.
+
+    UDP sockets expose no byte counter in ss, and Dante only reports
+    association bytes at disconnect, so a long torrent association
+    never moved quota while it ran (proven live, 2026-12-23).
+    An inet input chain counts packets addressed to relay ports
+    40000-40999: client->relay plus destination->relay, both
+    directions once (headers included, close enough for quota).
+    """
+    global _SOCKS_NFT_READY
+    if TEST_MODE:
+        return {}
+    try:
+        if not _SOCKS_NFT_READY:
+            chk = subprocess.run(
+                ["nft", "list", "set", "inet", "vps_socks_acct", "relay"],
+                capture_output=True, text=True, timeout=5)
+            if chk.returncode != 0:
+                for cmd in (
+                        ["nft", "add", "table", "inet", "vps_socks_acct"],
+                        ["nft", "add", "set", "inet", "vps_socks_acct",
+                         "relay", "{ type inet_service; flags dynamic; }"],
+                        ["nft", "add", "chain", "inet", "vps_socks_acct",
+                         "input", "{ type filter hook input priority -10;"
+                         " policy accept; }"],
+                        ["nft", "add", "rule", "inet", "vps_socks_acct",
+                         "input", "udp", "dport", "40000-40999",
+                         "add", "@relay", "{ udp dport counter }"]):
+                    subprocess.run(cmd, capture_output=True, text=True,
+                                   timeout=5)
+            _SOCKS_NFT_READY = True
+        out = subprocess.run(
+            ["nft", "-j", "list", "set", "inet", "vps_socks_acct",
+             "relay"], capture_output=True, text=True, timeout=5).stdout
+        data = json.loads(out or "{}")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
+    counters = {}
+    for item in data.get("nftables", []):
+        elements = (item.get("set") or {}).get("elem") or []
+        for elem in elements:
+            body = elem.get("elem") or elem
+            try:
+                counters[int(body["val"])] = int(
+                    (body.get("counter") or {}).get("bytes") or 0)
+            except (KeyError, TypeError, ValueError):
+                continue
+    return counters
+
+
+def socks_udp_counters(nft_counters=None, udp_rows=None, log_text=None):
+    """{identity: (username, total bytes)} for live SOCKS5 UDP relays."""
+    if nft_counters is None:
+        if TEST_MODE:
+            return {}
+        nft_counters = _socks_nft_counters()
+    if not nft_counters:
+        return {}
+    if udp_rows is None:
+        udp_rows = socks_udp_live(log_text=log_text)
+    out = {}
+    for row in udp_rows:
+        total = nft_counters.get(row["relay_port"])
+        if total is not None:
+            out[f"socks-udp:{row['relay_port']}:{row['ip']}"] = (
+                row["user"], int(total))
+    return out
+
+
+def _socks_live_credited():
+    try:
+        data = json.load(open(SSH_ACCOUNTING_PATH + ".socks-live.json"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _socks_live_save(live):
+    now = int(time.time())
+    live = {k: v for k, v in live.items()
+            if isinstance(v, list) and len(v) == 3
+            and now - int(v[2]) < 2 * 86400}
+    atomic_write(SSH_ACCOUNTING_PATH + ".socks-live.json",
+                 json.dumps(live) + "\n")
+
+
+def parse_socks_disconnects(text):
+    """[(key, username, payload bytes, live identity)] from SOCKS
+    disconnect log lines.
+
+    Dante logs exact byte counts at disconnect for both TCP and UDP:
+    ``tcp/connect ]: 50077060 -> pam.username%zk@ip.port ... -> 748, 748
+    -> external -> 50077060:`` (sent 748 + received 50077060) and
+    ``udpassociate ]: A/pk -> pam.username%zk@... -> B/pk, C/pk ->
+    external -> D/pk:`` (sent C + received D). Socket sampling missed
+    fast transfers entirely (baseline first sight, gone next tick) and
+    never saw UDP bytes at all. The python proxy logs the same totals
+    as ``disconnect username=zk ip:port bytes=N``.
+    """
+    out = []
+    for line in (text or "").splitlines():
+        m = re.search(r"disconnect (?:proto=(\w+) )?username=([\w.-]+)\s+"
+                      r"(\d{1,3}(?:\.\d{1,3}){3}):(\d+) bytes=(\d+)"
+                      r"(?: relay=(\d+))?", line)
+        if m:
+            proto = m.group(1) or "socks"
+            identity = (f"socks-udp:{m.group(6)}:{m.group(3)}"
+                        if m.group(6) else
+                        f"{proto}-tcp:{m.group(3)}:{m.group(4)}")
+            out.append((f"py:{m.group(2)}:{m.group(3)}:{m.group(4)}:"
+                        f"{m.group(5)}:"
+                        f"{hashlib.sha256(line.encode()).hexdigest()[:16]}",
+                        m.group(2),
+                        int(m.group(5)), identity))
+            continue
+        if "udpassociate ]" in line:
+            m = re.search(
+                r"\((\d+\.\d+)\) danted\[\d+\]:.*?"
+                r"-> [\w.]*%([\w.-]+)@(\d{1,3}(?:\.\d{1,3}){3})\.(\d+) "
+                r"\d{1,3}(?:\.\d{1,3}){3}\.(\d+) -> \d+/\d+, "
+                r"(\d+)/\d+ -> \S+ \S+ -> (\d+)/\d+:", line)
+            if m:
+                # Fractional time + client port in the key: repeated
+                # identical small transfers in one second (tracker
+                # announces) must not collide and credit only once.
+                out.append((f"dante-udp:{m.group(1)}:{m.group(2)}:"
+                            f"{m.group(3)}:{m.group(4)}:{m.group(5)}:"
+                            f"{m.group(6)}:{m.group(7)}",
+                            m.group(2), int(m.group(6)) + int(m.group(7)),
+                            f"socks-udp:{m.group(5)}:{m.group(3)}"))
+            continue
+        if "tcp/connect ]" in line:
+            m = re.search(
+                r"\((\d+\.\d+)\) danted\[\d+\]:.*?"
+                r"-> [\w.]*%([\w.-]+)@(\d{1,3}(?:\.\d{1,3}){3})\.(\d+) "
+                r"\S+ -> \d+, (\d+) -> \S+ \S+ -> (\d+):", line)
+            if m:
+                out.append((f"dante-tcp:{m.group(1)}:{m.group(2)}:"
+                            f"{m.group(3)}:{m.group(4)}:"
+                            f"{m.group(5)}:{m.group(6)}",
+                            m.group(2), int(m.group(5)) + int(m.group(6)),
+                            f"socks-tcp:{m.group(3)}:{m.group(4)}"))
+    return out
+
+
+def socks_disconnect_deltas(disconnects=None):
+    """{username: bytes} newly disconnected, credited exactly once.
+
+    First run only baselines the log tail: past sessions are not
+    retroactively charged. Credited keys persist beside the accounting
+    baselines, capped so the file cannot grow without bound.
+    """
+    if disconnects is None:
+        if TEST_MODE:
+            return {}
+        disconnects = parse_socks_disconnects(_dante_log_tail())
+    path = SSH_ACCOUNTING_PATH + ".socks-credited.json"
+    try:
+        credited = json.load(open(path))
+        if not isinstance(credited, list):
+            credited = []
+    except (OSError, ValueError):
+        credited = None
+    seen = set(credited or [])
+    live = _socks_live_credited()
+    deltas = {}
+    for row in disconnects:
+        key, user, total = row[0], row[1], row[2]
+        identity = row[3] if len(row) > 3 else ""
+        if key in seen:
+            continue
+        seen.add(key)
+        # Live sampling already credited part of this session while it
+        # ran; only the remainder is due at disconnect.
+        already = 0
+        entry = live.pop(identity, None) if identity else None
+        if isinstance(entry, list) and len(entry) == 3:
+            already = int(entry[1])
+        if credited is not None and total:
+            remainder = max(0, int(total) - already)
+            if remainder:
+                deltas[user] = deltas.get(user, 0) + remainder
+    atomic_write(path, json.dumps(sorted(seen)[-5000:]) + "\n")
+    _socks_live_save(live)
+    return deltas
+
+
 def _ssh_quota_actions(state, sessions=None):
     actions = []
     for acct in state["ssh"]:
         if (not acct.get("disabled") and acct.get("quota_bytes")
                 and int(acct.get("used_bytes") or 0)
                 >= acct["quota_bytes"]):
-            reason = (f"SSH quota used: "
+            reason = (f"Quota used: "
                       f"{format_bytes(acct['used_bytes'])} of "
                       f"{format_bytes(acct['quota_bytes'])}")
             acct["disabled"] = True
@@ -4303,23 +4821,44 @@ def _ssh_quota_actions(state, sessions=None):
             _ssh_set_locked(acct["name"], True)
             for pid, _s, _c in (sessions or {}).get(acct["name"], ()):
                 _terminate(pid)
+            for c in openvpn_clients_detailed():
+                if c.get("user") == acct["name"] and not TEST_MODE:
+                    _openvpn_kill(c)
             actions.append(f"disabled ssh {acct['name']}: {reason}")
     return actions
 
 
-def account_ssh_traffic(sessions=None, counters=None, state=None):
-    """Sample SSH sockets once; add deltas to used_bytes; enforce quota.
+def account_ssh_traffic(sessions=None, counters=None, state=None,
+                        ovpn_counters=None, socks_counters=None):
+    """Sample SSH/OpenVPN/SOCKS5 once; add deltas; enforce quota.
 
     Returns (state, actions). State is reloaded under the accounting lock
     (unless one is passed in, as in tests) so concurrent panel edits are
     not overwritten with a stale copy.
     """
-    sessions = ssh_sessions() if sessions is None else sessions
-    counters = (ssh_socket_counters(sessions) if counters is None
-                else counters)
     os.makedirs(os.path.dirname(SSH_ACCOUNTING_PATH) or ".", exist_ok=True)
     with open(SSH_ACCOUNTING_PATH + ".lock", "a+") as lock_fh:
         fcntl.flock(lock_fh, fcntl.LOCK_EX)
+        # Sample under the lock: the 1-second watcher and the periodic
+        # enforce timer both sample, and a sampler that read counters
+        # before waiting could rewind a baseline the other had already
+        # advanced, double-counting the difference on the next cycle
+        # (proven live via SOCKS5, 2026-12-23).
+        sessions = ssh_sessions() if sessions is None else sessions
+        counters = dict(ssh_socket_counters(sessions) if counters is None
+                        else counters)
+        # Same login, same quota: OpenVPN per-client bytes and SOCKS5
+        # client-socket bytes join the SSH deltas under their own
+        # identities, so baselines never mix routes or double-count.
+        counters.update(openvpn_counters() if ovpn_counters is None
+                        else ovpn_counters)
+        if socks_counters is None:
+            # Live SOCKS5 TCP+UDP bytes move quota during the session,
+            # not only at disconnect (long UDP associations otherwise
+            # never touch quota until they idle out).
+            socks_counters = dict(socks_socket_counters())
+            socks_counters.update(socks_udp_counters())
+        counters.update(socks_counters)
         try:
             baselines = json.load(open(SSH_ACCOUNTING_PATH))
             if not isinstance(baselines, dict):
@@ -4337,12 +4876,30 @@ def account_ssh_traffic(sessions=None, counters=None, state=None):
                 delta = int(total) - old_total
             else:
                 delta = 0               # counter reset; never go backwards
+            if identity.startswith(("socks-", "socks4-", "http-")):
+                # Stamp first sight even with no delta, so an idle
+                # relay or TCP socket ages out of Online after 5s
+                # (see socks_live).
+                live = _socks_live_credited()
+                if identity not in live:
+                    live[identity] = [user, 0, int(time.time())]
+                    _socks_live_save(live)
             if delta:
                 deltas[user] = deltas.get(user, 0) + delta
+                if identity.startswith(("socks-", "socks4-", "http-")):
+                    live = _socks_live_credited()
+                    entry = live.get(identity)
+                    credited_so_far = (int(entry[1]) if isinstance(
+                        entry, list) and len(entry) == 3 else 0)
+                    live[identity] = [user, credited_so_far + delta,
+                                      int(time.time())]
+                    _socks_live_save(live)
         # Only live sockets keep a baseline: reboot/closed sockets vanish.
         atomic_write(SSH_ACCOUNTING_PATH,
                      json.dumps({k: list(v) for k, v in counters.items()},
                                 indent=2) + "\n")
+        for user, total in socks_disconnect_deltas().items():
+            deltas[user] = deltas.get(user, 0) + total
         state = load_state() if state is None else state
         changed = False
         for acct in state["ssh"]:
@@ -4461,7 +5018,7 @@ def enforce_hysteria_devices(state, devices=None):
 
 
 def openvpn_clients_detailed(paths=None):
-    """[{proto,user,real,client_id,connected}] from status-version 2."""
+    """[{proto,user,real,virtual,bytes_*,client_id,connected}]."""
     clients = []
     for path in (OPENVPN_STATUS_LOGS if paths is None else paths):
         proto = "udp" if "udp" in os.path.basename(path) else "tcp"
@@ -4482,7 +5039,9 @@ def openvpn_clients_detailed(paths=None):
                 except (IndexError, ValueError):
                     return 0
             clients.append({"proto": proto, "user": f[9] if len(f) > 9 and f[9] else f[1],
-                            "real": f[2], "connected": num(8),
+                            "real": f[2], "virtual": f[3] if len(f) > 3 else "",
+                            "bytes_received": num(5), "bytes_sent": num(6),
+                            "connected": num(8),
                             "client_id": num(10)})
     return clients
 
@@ -4528,7 +5087,7 @@ def enforce_openvpn(state, clients=None):
     for c in openvpn_excess(state, clients):
         ok = True if TEST_MODE else _openvpn_kill(c)
         actions.append(f"openvpn {c['user']}: {'killed' if ok else 'could not kill'} "
-                       f"excess {c['proto']} client {c['client_id']} from {c['real']}")
+                       f"excess {c['proto']} client {c['client_id']} from {c.get('real') or '—'}")
     return actions
 
 
@@ -4559,6 +5118,11 @@ def openvpn_client_connect(state, env=None, clients=None, now=None):
             fcntl.flock(lock_fh, fcntl.LOCK_EX)
         live = [c for c in (openvpn_clients_detailed() if clients is None else clients)
                 if c["user"] == user]
+        # Combined limit: SSH/DNSTT/SOCKS5 sessions already held count
+        # against the same limit this OpenVPN login would join.
+        other = [e for e in unified_ssh_entries(
+            state, ovpn=clients).get(user, [])
+            if e["route"] != "openvpn"]
         pending = []
         try:
             with open(OPENVPN_PENDING, encoding="utf-8") as fh:
@@ -4569,7 +5133,7 @@ def openvpn_client_connect(state, env=None, clients=None, now=None):
         live_reals = {c["real"] for c in live}
         extra = [p for p in pending if p.get("user") == user
                  and p.get("real") not in live_reals and p.get("real") != real]
-        if len(live) + len(extra) >= limit:
+        if len(live) + len(extra) + len(other) >= limit:
             return 1
         pending.append({"user": user, "real": real, "at": now})
         try:
@@ -4645,7 +5209,7 @@ def socks_excess_ips(state, seen):
             allowed.update(ips)
     # A shared/CGNAT address that is within another account's limit is
     # never firewall-blocked: that would punish a legitimate user.
-    return excess - allowed
+    return {ip for ip in excess - allowed if ip != "0.0.0.0"}
 
 
 _SOCKS_FW_SYNCED = []
@@ -4659,8 +5223,13 @@ def _sync_socks_firewall(ips):
         return subprocess.run(["iptables", *args], capture_output=True,
                               text=True, timeout=10)
     run("-N", chain)
-    if run("-C", "INPUT", "-p", "tcp", "--dport", "1080", "-j", chain).returncode:
-        run("-I", "INPUT", "1", "-p", "tcp", "--dport", "1080", "-j", chain)
+    for port in ("1080", "1081", "3128"):
+        if run("-C", "INPUT", "-p", "tcp", "--dport", port, "-j", chain).returncode:
+            run("-I", "INPUT", "1", "-p", "tcp", "--dport", port, "-j", chain)
+    if run("-C", "INPUT", "-p", "udp", "--dport", "40000:40999",
+           "-j", chain).returncode:
+        run("-I", "INPUT", "1", "-p", "udp", "--dport", "40000:40999",
+            "-j", chain)
     current = set(re.findall(r"-s (\d+\.\d+\.\d+\.\d+)/32",
                              run("-S", chain).stdout))
     if current == set(ips):
@@ -4670,7 +5239,8 @@ def _sync_socks_firewall(ips):
     for ip in sorted(ips):
         run("-A", chain, "-s", f"{ip}/32", "-j", "DROP")
     _SOCKS_FW_SYNCED[:] = [set(ips)]
-    return [f"socks5: excess source IPs dropped on 1080: "
+    _SOCKS_FW_SYNCED[:] = [set(ips)]
+    return [f"proxy: excess source IPs dropped on 1080/1081/3128: "
             f"{', '.join(sorted(ips)) or 'none'}"]
 
 
@@ -4689,6 +5259,204 @@ def enforce_socks(state, seen=None):
         return [f"socks5 excess: {ip}" for ip in sorted(ips)]
     return _sync_socks_firewall(ips)
 
+
+
+# --- Unified SSH account: one limit across every route -------------------
+# SSH (Dropbear/OpenSSH/WS/SSL/payload), DNSTT (OpenSSH 2223), OpenVPN
+# and SOCKS5 are one account with one quota (account_ssh_traffic), one
+# session/IP limit, one lock/renew/expiry. A session is one SSH process,
+# one OpenVPN client, or one SOCKS5 source IP (an app opens many SOCKS
+# TCP connections; counting each would make a limit of 5 useless).
+# DNSTT bytes ride the OpenSSH socket counter, counted once; SOCKS5 UDP
+# relay bytes have no counter on Dante and stay uncounted (said plainly
+# on the card), while its control connection counts as the session.
+
+def ssh_session_peers(sessions=None, text=None):
+    """{pid: (local_port, peer_ip)} for live SSH session sockets."""
+    sessions = ssh_sessions() if sessions is None else sessions
+    pids = {pid for mine in sessions.values() for pid, _s, _c in mine}
+    if not pids:
+        return {}
+    if text is None:
+        if TEST_MODE:
+            return {}
+        try:
+            text = subprocess.run(
+                ["ss", "-tnp", "state", "established"],
+                capture_output=True, text=True, timeout=5).stdout
+        except (OSError, subprocess.SubprocessError):
+            return {}
+    peers = {}
+    for line in (text or "").splitlines():
+        if "users:((" not in line:
+            continue
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        # ss -unp omits the state column for UDP on some versions.
+        local, peer = ((parts[2], parts[3]) if parts[0].isdigit()
+                       else (parts[3], parts[4]))
+        try:
+            local_port = int(local.rsplit(":", 1)[1])
+        except ValueError:
+            continue
+        peer_ip = peer.rsplit(":", 1)[0].strip("[]")
+        for pid in (int(x) for x in re.findall(r"pid=(\d+)", line)):
+            if pid in pids:
+                peers[pid] = (local_port, peer_ip)
+    return peers
+
+
+def _boot_epoch():
+    try:
+        with open("/proc/stat", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("btime "):
+                    return int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0
+
+
+def unified_ssh_entries(state, sessions=None, ovpn=None, socks=None,
+                        peers=None):
+    """{user: [entry]} every live session on every SSH-account route.
+
+    Entry: route ssh/dnstt/openvpn/socks5, ip (may be loopback/empty),
+    order (epoch-ish, oldest first), plus kill data (pid / ovpn client).
+    """
+    sessions = ssh_sessions() if sessions is None else sessions
+    peers = ssh_session_peers(sessions) if peers is None else peers
+    boot = _boot_epoch()
+    entries = {}
+    for user, mine in sessions.items():
+        for pid, start, comm in mine:
+            local_port, peer_ip = peers.get(pid, (0, ""))
+            route = "dnstt" if local_port == 2223 else "ssh"
+            entries.setdefault(user, []).append({
+                "route": route, "ip": peer_ip, "pid": pid,
+                "order": boot + (start or 0) / 100.0})
+    clients = openvpn_clients_detailed() if ovpn is None else ovpn
+    for c in clients:
+        real = c.get("real") or ""
+        entries.setdefault(c.get("user"), []).append({
+            "route": "openvpn", "client": c,
+            "ip": real.rsplit(":", 1)[0].strip("[]") if real else "",
+            "order": float(c.get("connected") or 0)})
+    rows = socks_live() if socks is None else socks
+    for row in rows:
+        entries.setdefault(row["user"], []).append({
+            "route": row.get("route") or "socks5",
+            "ip": row.get("ip") or "",
+            "connections": row.get("connections", 1),
+            # No start time is knowable for a SOCKS source IP; treat it
+            # as newest so excess enforcement blocks it before killing
+            # an older SSH/OpenVPN session.
+            "order": time.time()})
+    for mine in entries.values():
+        mine.sort(key=lambda e: e["order"])
+    return entries
+
+
+def _kill_unified_entry(entry):
+    if entry["route"] in ("ssh", "dnstt"):
+        _terminate(entry["pid"])
+        return True
+    if entry["route"] == "openvpn":
+        return True if TEST_MODE else _openvpn_kill(entry["client"])
+    return False  # socks5: firewall by source IP, done by caller
+
+
+def enforce_unified_ssh(state, sessions=None, ovpn=None, socks=None,
+                        peers=None, seen=None):
+    """One session/IP limit across SSH+DNSTT+OpenVPN+SOCKS5.
+
+    Inactive (locked/expired/quota) accounts lose every live session on
+    every route. Over the limit, newest excess sessions die first;
+    SOCKS5 excess source IPs are firewall-dropped on 1080.
+    """
+    entries = unified_ssh_entries(state, sessions, ovpn, socks, peers)
+    actions, socks_block = [], set()
+    for acct in state["ssh"]:
+        mine = entries.get(acct["name"], [])
+        if not mine:
+            continue
+        limit = int(acct.get("ip_limit") or 0)
+        if not is_active(acct):
+            excess, why = mine, _db_t('expired or disabled')
+            if socks is None:
+                # Idle relays are hidden from the combined count, but
+                # a locked/expired account must not keep one either.
+                for row in socks_live(include_idle=True):
+                    if row["user"] == acct["name"] and row.get("ip"):
+                        socks_block.add(row["ip"])
+        elif limit and len(mine) > limit:
+            excess, why = mine[limit:], _db_t(
+                '{p0} sessions over a combined limit of {p1}',
+                p0=len(mine), p1=limit)
+        else:
+            continue
+        for entry in excess:
+            if entry["route"] in ("socks5", "socks4", "http"):
+                if entry["ip"]:
+                    socks_block.add(entry["ip"])
+                actions.append(_db_t(
+                    'socks5 {p0}: blocked {p1} ({p2})',
+                    p0=acct["name"], p1=entry["ip"], p2=why))
+            else:
+                ok = _kill_unified_entry(entry)
+                actions.append(_db_t(
+                    '{p0} {p1}: {p2} ({p3})', p0=entry["route"],
+                    p1=acct["name"],
+                    p2=_db_t('terminated') if ok else _db_t('could not kill'),
+                    p3=why))
+    if socks_block:
+        # Never block an IP another account is legitimately using.
+        allowed = set()
+        for acct in state["ssh"]:
+            if is_active(acct):
+                mine = entries.get(acct["name"], [])
+                limit = int(acct.get("ip_limit") or 0)
+                keep = mine[:limit] if limit else mine
+                allowed.update(e["ip"] for e in keep
+                               if e["route"] in ("socks5", "socks4", "http") and e["ip"])
+        socks_block -= allowed
+    if True:  # always sync: unlock/limit-raise must unblock
+        if TEST_MODE:
+            actions += [_db_t('socks5 excess: {p0}', p0=ip)
+                        for ip in sorted(socks_block)]
+        else:
+            # Merge with the log-window excess set so one sync does not
+            # unblock what the other just blocked.
+            try:
+                with open(DANTE_LOG, "rb") as fh:
+                    fh.seek(0, os.SEEK_END)
+                    fh.seek(max(0, fh.tell() - 2 * 1024 * 1024))
+                    text = fh.read().decode("utf-8", "replace")
+                log_seen = parse_dante_log(
+                    text, [a["name"] for a in state["ssh"]])
+            except OSError:
+                log_seen = {}
+            actions += _sync_socks_firewall(
+                socks_block | socks_excess_ips(state, log_seen))
+    return actions
+
+
+def kill_ssh_account_sessions(state, name):
+    """Drop every live session of one SSH account, every route."""
+    actions = []
+    for pid, _s, _c in ssh_sessions().get(name, ()):
+        _terminate(pid)
+        actions.append(_db_t('terminated ssh {p0} pid {p1}', p0=name, p1=pid))
+    for c in openvpn_clients_detailed():
+        if c.get("user") == name:
+            ok = True if TEST_MODE else _openvpn_kill(c)
+            actions.append(_db_t('openvpn {p0}: {p1} client {p2}',
+                             p0=name,
+                             p1=_db_t('killed') if ok else _db_t('could not kill'),
+                             p2=c.get("client_id")))
+    actions += enforce_socks(state)
+    return actions
 
 def watch_sessions():
     """Continuous limit watcher for every protocol.
@@ -4709,7 +5477,7 @@ def watch_sessions():
             actions += enforce_ssh(state, sessions)
             if tick % 5 == 0:
                 for fn in (enforce_xray_ip_limits, enforce_hysteria_devices,
-                           enforce_openvpn, enforce_socks):
+                           enforce_unified_ssh):
                     try:
                         actions += fn(state)
                     except Exception as exc:
@@ -4931,7 +5699,7 @@ def account_login(state, kind, acct, sessions=None, devices=None,
     dnstt_context = (kind or "").strip().lower() == "dnstt"
     kind = "ssh" if dnstt_context else normalize_kind(kind)
     info = {"online": False, "ips": [], "networks": {}, "sessions": 0,
-            "routes": [], "devices": None, "openvpn": [],
+            "routes": [], "devices": None, "openvpn": [], "socks": [],
             "last_activity": None, "note": None}
     if kind == "hysteria":
         if devices is None:
@@ -4955,13 +5723,28 @@ def account_login(state, kind, acct, sessions=None, devices=None,
         clients = ([] if dnstt_context
                    else openvpn_clients_detailed() if ovpn is None else ovpn)
         info["openvpn"] = [c for c in clients if c.get("user") == acct["name"]]
-        info["online"] = bool(mine or info["openvpn"])
+        info["socks"] = ([] if dnstt_context else
+                         [r for r in socks_live()
+                          if r["user"] == acct["name"]])
+        info["online"] = bool(mine or info["openvpn"] or info["socks"])
+        entries = unified_ssh_entries(
+            state, sessions=sessions, ovpn=clients,
+            socks=info["socks"]).get(acct["name"], [])
+        info["unified_sessions"] = len(entries)
+        info["unified_limit"] = int(acct.get("ip_limit") or 0)
+        breakdown = {}
+        for e in entries:
+            breakdown[e["route"]] = breakdown.get(e["route"], 0) + 1
+        info["unified_breakdown"] = breakdown
+        info["unified_ips"] = sorted({
+            e["ip"] for e in entries
+            if e["ip"] and not e["ip"].startswith("127.")})
         stamps = [c["connected"] for c in info["openvpn"] if c.get("connected")]
         if stamps:
             info["last_activity"] = datetime.datetime.fromtimestamp(
                 max(stamps)).strftime("%Y-%m-%d %H:%M:%S")
         info["note"] = (DNSTT_SHARED_NOTE if dnstt_context else
-                        "SSH, DNSTT and OpenVPN share this login; proxied "
+                        "SSH, DNSTT, OpenVPN, SOCKS4, SOCKS5 and HTTP proxy share this login; proxied "
                         "SSH routes land from loopback, so sessions are "
                         "shown, not client IPs")
         return info
@@ -5031,12 +5814,37 @@ def online(state, kind=None):
                      else ", ".join(sorted({c for _p, _s, c in mine})))
             print(f"{'ssh':<12} {acct['name']}  {len(mine)} session(s) "
                   f"({kinds})")
-    for log, name, address in (openvpn_clients()
-                               if kind in (None, "ssh") else ()):
+    for c in (openvpn_clients_detailed()
+              if kind in (None, "ssh") else ()):
         found = True
-        print(f"{'openvpn':<12} {name}  {address}  ({log})")
+        since = (datetime.datetime.fromtimestamp(c["connected"])
+                 .strftime("%H:%M:%S") if c.get("connected") else "?")
+        print(f"{'openvpn':<12} {c['user']}  {c.get('real') or '—'}  "
+              f"({(c.get('proto') or '').upper()} since {since}, "
+              f"{format_bytes(int(c.get('bytes_received') or 0) + int(c.get('bytes_sent') or 0))})")
+    for row in (socks_live() if kind in (None, "ssh") else ()):
+        found = True
+        print(f"{row.get('route', 'socks5'):<12} {row['user']}  {row['ip']}  "
+              f"({socks_row_label(row)})")
+    if kind in (None, "ssh"):
+        entries = unified_ssh_entries(state, sessions=sessions)
+        for acct in state["ssh"]:
+            mine = entries.get(acct["name"], [])
+            if not mine:
+                continue
+            found = True
+            breakdown = {}
+            for e in mine:
+                breakdown[e["route"]] = breakdown.get(e["route"], 0) + 1
+            parts = " + ".join(f"{k} {v}" for k, v in
+                               sorted(breakdown.items()))
+            limit = int(acct.get("ip_limit") or 0)
+            print(_db_t('{p0} {p1}  total {p2} session(s) ({p3}){p4}',
+                    p0=f"{'combined':<12}", p1=acct["name"],
+                    p2=len(mine), p3=parts,
+                    p4=(_db_t(' · limit {p0}', p0=limit) if limit else "")))
     if many_ips:
-        print(CGNAT_NOTE + ".")
+        print(t(CGNAT_NOTE) + ".")
     if not found:
         print("nobody online" if kind == "dnstt" else
               "nobody online (Xray IPs come from its stats API, falling "
@@ -6369,7 +7177,9 @@ PORT_TABLE = [
      "HAProxy TLS: WS/payload to SSH; gRPC on 443 only"),
     ("tcp", "80/8080/8880", "HAProxy HTTP: WS/payload/ACME; gRPC on 80 only"),
     ("tcp", "2053", "nginx gRPC TLS: vmess-grpc vless-grpc trojan-grpc"),
-    ("tcp", "1080", "SOCKS5 (dante), SSH username/password"),
+    ("tcp", "1080", "SOCKS5, SSH username/password"),
+    ("tcp", "1081", "SOCKS4, userid username:password"),
+    ("tcp", "3128", "HTTP proxy, SSH username/password"),
     ("tcp+udp", "1194", "OpenVPN"), ("tcp+udp", "8388", "Shadowsocks direct"),
     ("tcp", "127.0.0.1:7100/7200/7300", "udpgw gateway, TCP (through the tunnel)"),
     ("tcp", "127.0.0.1:10001-10007", "Xray WS and gRPC inbounds (loopback)"),
@@ -6721,7 +7531,7 @@ def _ufw_delete_rule(action, spec):
 def _script_port_specs():
     return ([f"{port}/tcp" for port in SCRIPT_PUBLIC_TCP]
             + [f"{port}/udp" for port in SCRIPT_PUBLIC_UDP]
-            + ["20000:30000/udp"])
+            + ["20000:30000/udp", "40000:40999/udp"])  # SOCKS5 UDP relay
 
 
 def _specific_specs(specific):
@@ -7050,8 +7860,7 @@ def lock(state, kind, name):
     save_state(state)
     if kind == "ssh":
         _ssh_set_locked(name, True)
-        for pid, _s, _c in ssh_sessions().get(name, ()):
-            _terminate(pid)
+        kill_ssh_account_sessions(state, name)
     elif kind == "hysteria":
         render_hysteria(state)
     else:
@@ -10434,7 +11243,7 @@ def _openvpn_menu(state):
         ("Restart services", "", restart_services),
     ]
     _submenu(state, "OPENVPN & UDP MENU", entries,
-             note="TCP/UDP 1194 · udpgw · SOCKS5")
+             note="TCP/UDP 1194 · 443/80 · udpgw · SOCKS4/5 · HTTP proxy")
 
 
 def _dnstt_mtu_selector(state):

@@ -410,11 +410,11 @@ class InstallerLines(unittest.TestCase):
     def test_version_and_manifest(self):
         self.assertEqual(
             re.findall(r'(?m)^SCRIPT_VERSION="([^"]+)"$', INSTALL),
-            ["1.0.9"])
+            ["1.0.10"])
         manifest = json.loads((ROOT / "versions.json").read_text())
         self.assertIn([v["version"] for v in manifest["versions"]],
-                      (["1.0.0", "1.0.1", "1.0.2", "1.0.3", "1.0.4", "1.0.5", "1.0.6", "1.0.7", "1.0.8"],
-                       ["1.0.0", "1.0.1", "1.0.2", "1.0.3", "1.0.4", "1.0.5", "1.0.6", "1.0.7", "1.0.8", "1.0.9"]))  # before/after manifest
+                      (["1.0.0", "1.0.1", "1.0.2", "1.0.3", "1.0.4", "1.0.5", "1.0.6", "1.0.7", "1.0.8", "1.0.9"],
+                       ["1.0.0", "1.0.1", "1.0.2", "1.0.3", "1.0.4", "1.0.5", "1.0.6", "1.0.7", "1.0.8", "1.0.9", "1.0.10"]))  # before/after manifest
         changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
         self.assertRegex(changelog, r"(?m)^## v?1\.0\.2$")
 
@@ -1040,10 +1040,13 @@ class AnyPayloadBothWays(unittest.TestCase):
                          (partial, b""))
 
     def test_card_text_says_both_ways(self):
-        for name in ("manage.py", "telegram_bot.py"):
-            text = (ROOT / name).read_text(encoding="utf-8")
-            self.assertIn("101 or no-response", text, name)
-            self.assertIn("OpenVPN", text, name)
+        text = (ROOT / "manage.py").read_text(encoding="utf-8")
+        self.assertIn("101 or no-response", text)
+        self.assertIn("OpenVPN", text)
+        # Telegram card is clean: payloads live in the picker.
+        text = (ROOT / "telegram_bot.py").read_text(encoding="utf-8")
+        self.assertIn("payloads_screen", text)
+        self.assertIn("SSH any-payload", text)
         if (ROOT / "i18n.py").exists():
             i18n = load("i18n_both_ways_under_test", "i18n.py")
             for source in (
@@ -1666,9 +1669,13 @@ class DnsttMtuAndScreens(unittest.TestCase):
         state = self._state()
         with mock.patch.object(manage, "ssh_sessions",
                                return_value=self.SESSIONS), \
-                mock.patch.object(manage, "openvpn_clients",
-                                  return_value=[("tcp", "alice",
-                                                 "10.0.0.2")]) as ovpn:
+                mock.patch.object(
+                    manage, "openvpn_clients_detailed",
+                    return_value=[{"user": "alice", "proto": "tcp",
+                                   "real": "10.0.0.2",
+                                   "connected": 1}]), \
+                mock.patch.object(manage, "socks_live",
+                                  return_value=[]):
             _r, dnstt = self._printed(manage.online, state, "dnstt")
             _r, ssh = self._printed(manage.online, state, "ssh")
         self._clean(dnstt)
@@ -1752,7 +1759,9 @@ class DnsttMtuAndScreens(unittest.TestCase):
                                                  "10.0.0.2")]), \
                 mock.patch.object(manage, "openvpn_clients_detailed",
                                   return_value=[{"user": "alice",
-                                                 "connected": 1}]):
+                                                 "connected": 1}]), \
+                mock.patch.object(manage, "socks_live",
+                                  return_value=[]):
             screens = [panel.proto_menu("dnstt"),
                        panel.online_screen("dnstt"),
                        panel.login_screen("dnstt", "alice"),
@@ -2177,9 +2186,14 @@ class GrpcOn443And80(unittest.TestCase):
             sources["web_panel.py"] = (ROOT / "web_panel.py").read_text(
                 encoding="utf-8")
         for name, source in sources.items():
-            self.assertIn("443 TLS / 80 / 2053 TLS", source, name)
-            self.assertIn(self.NOTE, source, name)
+            self.assertIn("443 TLS · 80 · 2053 TLS", source, name)
             self.assertNotIn("2053  ·  service", source, name)
+        # Telegram card is grouped short lines with no explanation
+        # paragraph; terminal/web keep the port-specific note.
+        self.assertNotIn(self.NOTE, sources["telegram_bot.py"])
+        self.assertIn(self.NOTE, sources["manage.py"])
+        if "web_panel.py" in sources:
+            self.assertIn(self.NOTE, sources["web_panel.py"])
         self.assertIn("PRI * HTTP/2.0 goes to gRPC, not SSH",
                       sources["manage.py"])
         if "web_panel.py" in sources:

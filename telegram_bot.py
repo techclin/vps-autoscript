@@ -58,7 +58,7 @@ PROTOCOLS = {
     "shadowsocks": ("⚫ Shadowsocks", "shadowsocks", "WS · 8388"),
     "hysteria": ("🚀 Hysteria2", "hysteria", "UDP 53/443 · hopping"),
     "dnstt": ("📡 DNSTT", "ssh", "DNS tunnel · UDP 53"),
-    "openvpn": ("🛡 OpenVPN", "ssh", "TCP/UDP 1194 · udpgw"),
+    "openvpn": ("🛡 OpenVPN", "ssh", "TCP/UDP 1194 · 443/80 · udpgw"),
 }
 TITLES = {key: label.split(" ", 1)[1] for key, (label, _k, _n)
           in PROTOCOLS.items()}
@@ -1855,10 +1855,18 @@ class Panel:
                     lines.append(f"🟢 <b>SSH</b> <code>{esc(acct['name'])}"
                                  f"</code> — {len(mine)} session(s) "
                                  f"({esc(routes)})")
-            for _log, name, address in (() if proto == "dnstt"
-                                        else mg.openvpn_clients()):
-                lines.append(f"🟢 <b>OpenVPN</b> <code>{esc(name)}</code>"
-                             f" — <code>{esc(address)}</code>")
+            for c in (() if proto == "dnstt"
+                      else mg.openvpn_clients_detailed()):
+                lines.append(
+                    f"🟢 <b>OpenVPN</b> <code>{esc(c['user'])}</code>"
+                    f" — <code>{esc(c.get('real') or '—')}</code> "
+                    f"({esc((c.get('proto') or '').upper())}, "
+                    f"{esc(mg.format_bytes(int(c.get('bytes_received') or 0) + int(c.get('bytes_sent') or 0)))})")
+            for row in (() if proto == "dnstt" else mg.socks_live()):
+                lines.append(
+                    f"🟢 <b>{esc(row.get('route','socks5').upper())}</b> <code>{esc(row['user'])}</code>"
+                    f" — <code>{esc(row['ip'])}</code> "
+                    f"({esc(mg.socks_row_label(row))})")
         if many_ips:
             lines += ["", f"<i>{esc(mg.CGNAT_NOTE)}.</i>"]
         return lines
@@ -1962,8 +1970,8 @@ class Panel:
             filled = mg._quota_filled(fraction, 10)
             square = ("🟥" if fraction >= 0.9
                       else "🟨" if fraction >= 0.75 else "🟩")
-            lines.append(square * filled + "⬜" * (10 - filled)
-                         + f"  {esc(detail)}")
+            lines.append(square * filled + "⬜" * (10 - filled))
+            lines.append(esc(detail))
         return lines
 
     def _account_line(self, acct):
@@ -2042,61 +2050,53 @@ class Panel:
         lines = [f"{PROTOCOLS[proto][0].split(' ')[0]} "
                  f"<b>{esc(TITLES[proto])} account"
                  + (" created" if created else "") + "</b>", "",
-                 f"👤 Username <code>{esc(acct['name'])}</code>"]
+                 f"👤 <b>{esc(acct['name'])}</b>"]
         if notices:
             lines[1:1] = [""] + list(notices)
         links = []
         if proto in ("ssh", "openvpn", "dnstt"):
-            lines.append("🔑 Password " + (f"<code>{esc(password)}</code>"
-                         if password else
-                         "<i>not stored — shown once at creation</i>"))
+            lines.append("🔑 <b>Password:</b> " + (f"<code>{esc(password)}</code>"
+                         if password else "<i>not stored</i>"))
         if proto == "dnstt":
             info = state.get("dnstt", {})
             lines += [
-                f"📡 Nameserver <code>{esc(info.get('domain') or 'not set up')}</code>",
-                f"🔐 Public key <code>{esc(mg._dnstt_pubkey() or 'not set up')}</code>",
-                "🌍 Resolver: carrier DNS, or a public resolver",
-                "<i>Put the nameserver above in the app, not the tns. "
-                "record. Same SSH login works on SSH/OpenVPN.</i>",
+                "📡 <b>Nameserver:</b>",
+                f"<code>{esc(info.get('domain') or 'not set up')}</code>",
+                "🔐 <b>Public key:</b>",
+                f"<code>{esc(mg._dnstt_pubkey() or 'not set up')}</code>",
+                "🌍 <b>Resolver:</b> carrier / public DNS",
             ]
             if not info.get("enabled"):
                 lines.append("🟡 DNSTT is not enabled on this server yet.")
         elif proto in ("ssh", "openvpn"):
             lines += [
-                f"🌐 Domain <code>{esc(domain)}</code>",
-                f"🖥 IPv4 <code>{esc(mg.server_ipv4() or '—')}</code>",
+                f"🌐 <code>{esc(domain)}</code>",
+                f"🖥 <code>{esc(mg.server_ipv4() or '—')}</code>",
                 "",
-                "🔐 OpenSSH <code>22 / 2222 / 2223</code>",
-                "💧 Dropbear <code>109 / 143</code>",
-                "🔒 SSH-SSL <code>445 / 777</code>",
-                "✨ WS TLS <code>443 / 8443 / 2096 / 2087</code>",
-                "✨ WS plain <code>80 / 8080 / 8880</code>",
-                "🧩 Any payload: <b>YES</b> · SSH + OpenVPN · 101 or no-response · paths <code>/ssh-ws</code> <code>/ovpn-ws</code>",
-                "🛡 OpenVPN <code>TCP+UDP 1194</code> · SOCKS5 "
-                "<code>1080</code>",
-                "📦 UDP gw <code>7100 / 7200 / 7300</code>",
-                f"✨ SSH-WS 443 payload (TLS ON, SNI {esc(domain)} or your bug host) <code>{esc(mg.ssh_ws_payload(domain))}</code>",
-                f"✨ SSH-WS 80 payload (TLS OFF / plain) <code>{esc(mg.ssh_ws_payload(domain))}</code>",
-                f"🧩 SSH any-payload (443 TLS / 80 plain) <code>{esc(mg.ssh_any_payload(domain))}</code>",
-                f"🛡 OpenVPN 443 payload (TLS ON, SNI {esc(domain)} or your bug host) <code>{esc(mg.openvpn_payload(domain, 443))}</code>",
-                f"🛡 OpenVPN 80 payload (TLS OFF / plain) <code>{esc(mg.openvpn_payload(domain, 80))}</code>",
+                "<b>— Ports —</b>",
+                "<b>SSH:</b> <code>22 · 2222 · 2223</code>",
+                "<b>Dropbear:</b> <code>109 · 143</code>",
+                "<b>SSL:</b> <code>445 · 777</code>",
+                "<b>WS TLS:</b> <code>443 · 8443 · 2096 · 2087</code>",
+                "<b>WS plain:</b> <code>80 · 8080 · 8880</code>",
+                "<b>OpenVPN:</b> <code>1194 TCP+UDP</code>",
+                "↳ <code>443 TLS · 80 plain</code>",
+                "<b>SOCKS5:</b> <code>1080 TCP+UDP</code>",
+                "<b>SOCKS4:</b> <code>1081</code>",
+                "<b>HTTP proxy:</b> <code>3128</code>",
+                "<b>UDP gateway:</b> <code>7100 · 7200 · 7300</code>",
             ]
-            url = mg.download_url(state)
-            if url:
-                links = [("OpenVPN UDP", url + "client-udp.ovpn"),
-                         ("OpenVPN TCP", url + "client-tcp.ovpn"),
-                         ("OpenVPN 443 profile", url + "client-443.ovpn"),
-                         ("OpenVPN 80 profile", url + "client-80.ovpn")]
         elif proto == "hysteria":
             lines += [
-                f"🔑 Password <code>{esc(acct['secret'])}</code>",
-                f"🧾 Auth (apps) <code>{esc(acct['name'])}:"
-                f"{esc(acct['secret'])}</code>",
-                f"🌐 Domain <code>{esc(domain)}</code>",
-                "🚀 UDP <code>53 · 443 · hopping 20000-30000</code>",
-                "✨ Any SNI · Allow Insecure <b>ON</b>",
-                "<i>One-field apps need username:password, not the "
-                "password alone.</i>",
+                f"🔑 <b>Password:</b> <code>{esc(acct['secret'])}</code>",
+                "🧾 <b>Auth (apps):</b>",
+                f"<code>{esc(acct['name'])}:{esc(acct['secret'])}</code>",
+                f"🌐 <code>{esc(domain)}</code>",
+                "",
+                "<b>— Ports —</b>",
+                "<b>UDP:</b> <code>53 · 443</code>",
+                "<b>Hopping:</b> <code>20000-30000</code>",
+                "✨ <b>SNI:</b> any · <b>Insecure:</b> ON",
             ]
             links = mg.links_for(state, acct)
         else:
@@ -2104,31 +2104,30 @@ class Panel:
                             else "Password")
             spec = mg.PROTOCOLS[proto]
             lines += [
-                f"🔑 {secret_label} <code>{esc(acct['secret'])}</code>",
-                f"🌐 Domain <code>{esc(domain)}</code>",
-                f"🛣 WS path <code>{esc(spec['path'])}</code>",
-                "✨ TLS <code>443 / 8443 / 2096 / 2087</code>",
-                "✨ Plain <code>80 / 8080 / 8880</code>",
+                f"🔑 <b>{secret_label}:</b> <code>{esc(acct['secret'])}</code>",
+                f"🌐 <code>{esc(domain)}</code>",
+                f"🛣 <b>WS path:</b> <code>{esc(spec['path'])}</code>",
+                "",
+                "<b>— Ports —</b>",
+                "<b>WS TLS:</b> <code>443 · 8443 · 2096 · 2087</code>",
+                "<b>WS plain:</b> <code>80 · 8080 · 8880</code>",
             ]
             if spec.get("grpc_service"):
-                lines.append(f"⚡ gRPC <code>443 TLS / 80 / 2053 TLS · "
-                             f"{esc(spec['grpc_service'])}</code>")
-                lines.append("<i>gRPC links are port-specific (443/80/2053); port 80 has no TLS.</i>")
+                lines.append("<b>gRPC:</b> <code>443 TLS · 80 · 2053 TLS</code>")
+                lines.append(f"↳ <code>{esc(spec['grpc_service'])}</code>")
             if proto == "shadowsocks":
-                lines.append(f"⚫ Direct <code>8388 TCP+UDP</code> · "
-                             f"<code>{esc(mg.SS_METHOD)}</code>")
+                lines.append("<b>Direct:</b> <code>8388 TCP+UDP</code>")
+                lines.append(f"<b>Method:</b> <code>{esc(mg.SS_METHOD)}</code>")
             links = mg.links_for(state, acct)
         lines += [
             "",
-            f"👥 {esc(LIMIT_LABEL.get(proto, 'IP limit').capitalize())}: "
-            f"<b>{esc(limit)}</b>",
-            f"⏰ Expires {esc(mg._expiry_text(acct))}",
+            f"👥 <b>{esc(LIMIT_LABEL.get(proto, 'IP limit').capitalize())}:</b> "
+            f"{esc(limit)}",
+            f"⏰ <b>Expires:</b> {esc(mg._expiry_text(acct))}",
         ]
         if proto in QUOTA_PROTOS:
             lines += self._quota_lines(acct)
-        if proto in ("ssh", "dnstt", "openvpn"):
-            lines.append("<i>SSH traffic only; OpenVPN/SOCKS5 excluded.</i>")
-        lines.append(f"📌 Status <b>{esc(mg._status_text(acct))}</b>")
+        lines.append(f"📌 <b>Status:</b> {esc(mg._status_text(acct))}")
         if updated:
             lines.append(f"🕐 Updated {datetime.datetime.now():%H:%M:%S}")
         for label, link in links:
@@ -2137,6 +2136,11 @@ class Panel:
         rows = []
         if proto == "dnstt" and not state.get("dnstt", {}).get("enabled"):
             rows.append([btn("🛰 Setup DNSTT", "dnstt|setup")])
+        if proto in ("ssh", "openvpn"):
+            rows.append([btn('🧩 Payloads',
+                             f"payloads|{proto}|{name}"),
+                         btn('📄 .ovpn files',
+                             f"ovpnmenu|{proto}|{name}")])
         rows.append([btn("🔄 Refresh", f"ref|{proto}|{name}"),
                      btn("📊 Quota / limit", f"lim|{proto}|{name}")])
         rows.append([btn("👥 Check login", f"login|{proto}|{name}")])
@@ -2183,8 +2187,14 @@ class Panel:
                          + (f" ({esc(', '.join(info['routes']))})"
                             if info["routes"] else ""))
         for c in info["openvpn"]:
-            lines.append(f"🛡 OpenVPN {esc(c.get('proto', '').upper())} "
-                         f"— <code>{esc(c.get('real', ''))}</code>")
+            lines.append(
+                f"🛡 OpenVPN {esc(c.get('proto', '').upper())} "
+                f"— <code>{esc(c.get('real', ''))}</code> "
+                f"({esc(mg.format_bytes(int(c.get('bytes_received') or 0) + int(c.get('bytes_sent') or 0)))})")
+        for row in info.get("socks", []):
+            lines.append(
+                f"🧦 {esc(row.get('route','socks5').upper())} — <code>{esc(row['ip'])}</code> "
+                f"({esc(mg.socks_row_label(row))})")
         if info["devices"] is not None:
             lines.append(f"📱 {info['devices']} device(s)")
         if info["last_activity"]:
@@ -2511,25 +2521,81 @@ class Panel:
                   else "✅ <b>Auto reboot disabled.</b>")
         return self.auto_reboot_screen(notice)
 
-    def ovpn_files_screen(self):
+    # -- OpenVPN .ovpn documents --------------------------------------
+    # Files are sent as Telegram documents, never as download URLs:
+    # the token URL stays off Telegram entirely.
+
+    _OVPN_FILES = {"udp": "client-udp.ovpn", "tcp": "client-tcp.ovpn",
+                   "443": "client-443.ovpn", "80": "client-80.ovpn"}
+
+    def _ovpn_file_rows(self):
+        return [[btn("📄 UDP .ovpn", "ovpnfile|udp"),
+                 btn("📄 TCP .ovpn", "ovpnfile|tcp")],
+                [btn("📄 443 .ovpn", "ovpnfile|443"),
+                 btn("📄 80 .ovpn", "ovpnfile|80")]]
+
+    def ovpn_document(self, kind):
+        """(filename, bytes, caption) for one .ovpn profile."""
+        filename = self._OVPN_FILES.get(str(kind))
+        if not filename:
+            raise ValueError("that button is out of date — tap /menu")
         state = self.state()
         self._quiet(self.mg.ensure_openvpn_client_files, state)
-        url = self.mg.download_url(state)
-        if not url:
-            lines = ["🛡 <b>OpenVPN client files</b>", "",
-                     "<i>No download token on this server yet.</i>"]
-        else:
-            lines = ["🛡 <b>OpenVPN client files</b>", "",
-                     "<b>UDP</b>", f"<code>{esc(url)}client-udp.ovpn</code>",
-                     "", "<b>TCP</b>",
-                     f"<code>{esc(url)}client-tcp.ovpn</code>",
-                     "", "<b>443</b>",
-                     f"<code>{esc(url)}client-443.ovpn</code>",
-                     f"🛡 OpenVPN 443 payload (TLS ON, SNI {esc(state['domain'])} or your bug host) <code>{esc(self.mg.openvpn_payload(state['domain'], 443))}</code>",
-                     "", "<b>80</b>",
-                     f"<code>{esc(url)}client-80.ovpn</code>",
-                     f"🛡 OpenVPN 80 payload (TLS OFF / plain) <code>{esc(self.mg.openvpn_payload(state['domain'], 80))}</code>"]
-        return fit(lines), kb([btn("⬅️ OpenVPN", "p|openvpn")])
+        path = os.path.join(self.mg.ETC_DIR, "clients", filename)
+        try:
+            with open(path, "rb") as fh:
+                data = fh.read()
+        except OSError:
+            raise ValueError("that .ovpn file is not available yet")
+        caption = (f"🛡 <b>{esc(filename)}</b>\n"
+                   "⏳ <i>Auto-deletes in 2 minutes.</i>")
+        return filename, data, caption
+
+    def payloads_screen(self, proto, name):
+        """Payload picker: the card stays clean, each payload is
+        sent as its own copyable message when tapped."""
+        lines = ["🧩 <b>Payloads</b>", "",
+                 "<i>Tap one — it is sent as a copyable message.</i>"]
+        rows = [[btn("✨ SSH-WS 443", "payload|ssh443"),
+                 btn("✨ SSH-WS 80", "payload|ssh80")],
+                [btn("🧩 SSH any-payload", "payload|sshany")],
+                [btn("🛡 OpenVPN 443", "payload|ovpn443"),
+                 btn("🛡 OpenVPN 80", "payload|ovpn80")],
+                [btn("⬅️ Back", f"show|{proto}|{name}")]]
+        return fit(lines), kb(*rows)
+
+    def payload_message(self, kind):
+        """One short message: label + payload alone in <code>."""
+        domain = self.state()["domain"]
+        mg = self.mg
+        items = {
+            "ssh443": ("✨ SSH-WS 443 payload (TLS ON)",
+                       mg.ssh_ws_payload(domain)),
+            "ssh80": ("✨ SSH-WS 80 payload (TLS OFF / plain)",
+                      mg.ssh_ws_payload(domain)),
+            "sshany": ("🧩 SSH any-payload (443 TLS / 80 plain)",
+                       mg.ssh_any_payload(domain)),
+            "ovpn443": ("🛡 OpenVPN 443 payload (TLS ON)",
+                        mg.openvpn_payload(domain, 443)),
+            "ovpn80": ("🛡 OpenVPN 80 payload (TLS OFF / plain)",
+                       mg.openvpn_payload(domain, 80)),
+        }
+        if kind not in items:
+            raise ValueError("that button is out of date — tap /menu")
+        label, payload = items[kind]
+        return (f"{label}\n<code>{esc(payload)}</code>\n"
+                + "⏳ <i>Auto-deletes in 2 minutes.</i>")
+
+    def ovpn_files_screen(self, proto=None, name=None):
+        state = self.state()
+        self._quiet(self.mg.ensure_openvpn_client_files, state)
+        lines = ["🛡 <b>OpenVPN client files</b>", "",
+                 "📄 <i>Tap a .ovpn button below — the file is sent here.</i>"]
+        rows = self._ovpn_file_rows()
+        rows.append([btn("⬅️ Back",
+                         f"show|{proto}|{name}"
+                         if proto and name else "p|openvpn")])
+        return fit(lines), kb(*rows)
 
     def backup_screen(self, tool_id=None):
         # tool_id is set only by Uninstall's Backup first: that visit
@@ -2991,6 +3057,12 @@ class Panel:
             if sub == "offyes":
                 return self.do_auto_reboot(None), None, True
             return self.auto_reboot_screen(), None, False
+        if action == "payloads":
+            return self.payloads_screen(_proto(parts[1]), parts[2]), \
+                None, False
+        if action == "ovpnmenu":
+            return self.ovpn_files_screen(_proto(parts[1]), parts[2]), \
+                None, False
         if action == "ovpnfiles":
             return self.ovpn_files_screen(), None, False
         if action == "backup":
@@ -3074,6 +3146,90 @@ class Telegram:
         self._opener = opener
         self.panel = panel
         self.flows = {}
+        self._delete_lock = threading.Lock()
+        self._delete_timers = {}
+        self._auto_refresh_lock = threading.Lock()
+        self._auto_refresh_gen = {}
+
+    # -- payload/.ovpn auto-delete -------------------------------------------
+    # Sent payload messages and .ovpn documents delete after 2 minutes. The
+    # pending list is persisted beside the panel state so a bot
+    # restart inside the window still deletes (overdue on startup,
+    # remaining time re-armed), instead of orphaning the file.
+
+    OVPN_DELETE_AFTER = 120
+
+    def _pending_deletes_path(self):
+        etc = getattr(getattr(self.panel, "mg", None), "ETC_DIR", None) \
+            or os.environ.get("VPS_AUTOSCRIPT_ETC_DIR",
+                              "/etc/vps-autoscript")
+        return os.path.join(etc, "telegram-pending-deletes.json")
+
+    def _load_pending_deletes(self):
+        try:
+            with open(self._pending_deletes_path(),
+                      encoding="utf-8") as fh:
+                rows = json.load(fh)
+        except (OSError, ValueError):
+            return []
+        return [r for r in rows if isinstance(r, dict)
+                and r.get("chat_id") is not None
+                and r.get("message_id") is not None] \
+            if isinstance(rows, list) else []
+
+    def _save_pending_deletes(self, rows):
+        path = self._pending_deletes_path()
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(rows, fh)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, path)
+        except OSError:
+            pass  # timer still fires; persistence is best-effort
+
+    def _arm_delete_timer(self, chat_id, message_id, delay):
+        timer = threading.Timer(max(0, delay), self._delete_message,
+                                args=(chat_id, message_id))
+        timer.daemon = True
+        with self._delete_lock:
+            old = self._delete_timers.pop((chat_id, message_id), None)
+            if old is not None:
+                old.cancel()
+            self._delete_timers[(chat_id, message_id)] = timer
+        timer.start()
+        return timer
+
+    def schedule_delete(self, chat_id, message_id, delay=None):
+        if delay is None:
+            delay = self.OVPN_DELETE_AFTER
+        with self._delete_lock:
+            rows = [r for r in self._load_pending_deletes()
+                    if not (r["chat_id"] == chat_id
+                            and r["message_id"] == message_id)]
+            rows.append({"chat_id": chat_id, "message_id": message_id,
+                         "delete_at": time.time() + delay})
+            self._save_pending_deletes(rows)
+        return self._arm_delete_timer(chat_id, message_id, delay)
+
+    def _delete_message(self, chat_id, message_id):
+        with contextlib.suppress(Exception):
+            self.call("deleteMessage", {"chat_id": chat_id,
+                                        "message_id": message_id})
+        with self._delete_lock:
+            self._delete_timers.pop((chat_id, message_id), None)
+            rows = [r for r in self._load_pending_deletes()
+                    if not (r["chat_id"] == chat_id
+                            and r["message_id"] == message_id)]
+            self._save_pending_deletes(rows)
+
+    def resume_pending_deletes(self):
+        now = time.time()
+        for row in self._load_pending_deletes():
+            delay = float(row.get("delete_at") or 0) - now
+            self._arm_delete_timer(row["chat_id"],
+                                   row["message_id"], delay)
 
     def _scrub(self, text):
         return str(text).replace(self._token, "<token>")
@@ -3112,6 +3268,48 @@ class Telegram:
 
     def send(self, chat_id, screen):
         return self.call("sendMessage", self._payload(chat_id, screen))
+
+    def send_document(self, chat_id, filename, data, caption=None):
+        """sendDocument with the file bytes attached (multipart).
+
+        The caption carries only the profile name -- never a
+        server path or download token."""
+        boundary = "----techclin" + secrets.token_hex(16)
+        chunks = []
+        def field(name, value):
+            chunks.append(
+                f"--{boundary}\r\nContent-Disposition: form-data; "
+                f'name="{name}"\r\n\r\n{value}\r\n'.encode())
+        field("chat_id", chat_id)
+        if caption:
+            field("caption", caption[:1024])
+            field("parse_mode", "HTML")
+        chunks.append(
+            f"--{boundary}\r\nContent-Disposition: form-data; "
+            f'name="document"; filename="{filename}"\r\n'
+            "Content-Type: application/x-openvpn-profile\r\n\r\n"
+            .encode())
+        chunks.append(data)
+        chunks.append(f"\r\n--{boundary}--\r\n".encode())
+        request = urllib.request.Request(
+            f"{API_ROOT}/bot{self._token}/sendDocument",
+            data=b"".join(chunks),
+            headers={"Content-Type":
+                     f"multipart/form-data; boundary={boundary}"},
+            method="POST")
+        try:
+            with self._opener(request, timeout=60) as response:
+                raw = response.read()
+        except urllib.error.HTTPError as exc:
+            if exc.code in (401, 403, 404):
+                raise
+            raw = exc.read()
+        body = json.loads(raw.decode("utf-8", "replace"))
+        if not body.get("ok"):
+            raise RuntimeError(self._scrub(
+                f"Telegram sendDocument failed: "
+                f"{body.get('description', body)}"))
+        return body.get("result")
 
     def edit(self, chat_id, message_id, screen):
         payload = self._payload(chat_id, screen)
@@ -3231,6 +3429,77 @@ class Telegram:
                   file=sys.stderr, flush=True)
 
 
+    # -- 5-second auto-refresh for Check login / Online ---------------
+    # Clinton asked for it on the Check login screen (2026-12-25):
+    # while that screen (or Online) is showing, re-render and edit
+    # the same message every 5 seconds so connections appearing,
+    # going idle or closing show without tapping Refresh. Any other
+    # tap or message in the chat cancels it; it also stops itself
+    # after 5 minutes so a forgotten screen does not edit forever.
+
+    AUTO_REFRESH_SECONDS = 5
+    AUTO_REFRESH_MAX = 60
+
+    @staticmethod
+    def _auto_refresh_target(data):
+        parts = str(data or "").split("|")
+        if parts[0] == "login" and len(parts) >= 3:
+            return ("login", parts[1], parts[2])
+        if parts[:2] == ["refresh", "login"] and len(parts) >= 4:
+            return ("login", parts[2], parts[3])
+        if parts[0] == "online":
+            return ("online", parts[1] if len(parts) > 1 else None,
+                    None)
+        if parts[:2] == ["refresh", "online"]:
+            return ("online", parts[2] if len(parts) > 2 else None,
+                    None)
+        return None
+
+    def _cancel_auto_refresh(self, chat_id):
+        with self._auto_refresh_lock:
+            self._auto_refresh_gen[chat_id] = \
+                self._auto_refresh_gen.get(chat_id, 0) + 1
+
+    def _start_auto_refresh(self, chat_id, message_id, target):
+        if not message_id or target is None:
+            return None
+        with self._auto_refresh_lock:
+            gen = self._auto_refresh_gen.get(chat_id, 0) + 1
+            self._auto_refresh_gen[chat_id] = gen
+        thread = threading.Thread(
+            target=self._auto_refresh_worker,
+            args=(chat_id, message_id, target, gen),
+            name="auto-refresh", daemon=True)
+        thread.start()
+        return thread
+
+    def _auto_refresh_worker(self, chat_id, message_id, target, gen):
+        kind, proto, name = target
+        for _ in range(self.AUTO_REFRESH_MAX):
+            for _tick in range(self.AUTO_REFRESH_SECONDS * 2):
+                time.sleep(0.5)
+                with self._auto_refresh_lock:
+                    if self._auto_refresh_gen.get(chat_id) != gen:
+                        return
+            try:
+                if kind == "login":
+                    screen = self.panel.login_screen(
+                        _proto(proto), name)
+                else:
+                    screen = self.panel.online_screen(proto)
+                text, keyboard = screen
+                screen = (text + "\n\n🕐 Updated "
+                          f"{datetime.datetime.now():%H:%M:%S}",
+                          keyboard)
+                payload = self._payload(chat_id, screen)
+                payload["message_id"] = message_id
+                # Direct edit, never edit(): its send-a-new-message
+                # fallback would spam the chat every 5 seconds if
+                # the screen message was deleted.
+                self.call("editMessageText", payload, timeout=5)
+            except Exception:
+                return
+
     def handle_update(self, update, admins):
         callback = update.get("callback_query")
         if callback:
@@ -3244,6 +3513,44 @@ class Telegram:
                           {"callback_query_id": callback.get("id")})
                 return
             self.panel.toast = None
+            if self._auto_refresh_target(
+                    callback.get("data")) is None:
+                self._cancel_auto_refresh(chat_id)
+            if str(callback.get("data") or "").startswith("payload|"):
+                kind = str(callback["data"]).split("|", 1)[1]
+                try:
+                    sent = self.send(
+                        chat_id,
+                        (self.panel.payload_message(kind), None))
+                    if isinstance(sent, dict) \
+                            and sent.get("message_id") is not None:
+                        self.schedule_delete(chat_id,
+                                             sent["message_id"])
+                except Exception as exc:
+                    self.send(chat_id, self.error_screen(exc))
+                with contextlib.suppress(Exception):
+                    self.call("answerCallbackQuery",
+                              {"callback_query_id": callback.get("id")})
+                return
+            if str(callback.get("data") or "").startswith("ovpnfile|"):
+                kind = str(callback["data"]).split("|", 1)[1]
+                try:
+                    filename, data, caption = \
+                        self.panel.ovpn_document(kind)
+                    sent = self.send_document(chat_id, filename, data,
+                                              caption)
+                    if isinstance(sent, dict) \
+                            and sent.get("message_id") is not None:
+                        self.schedule_delete(chat_id,
+                                             sent["message_id"])
+                    answer_text = None
+                except Exception as exc:
+                    self.send(chat_id, self.error_screen(exc))
+                    answer_text = None
+                with contextlib.suppress(Exception):
+                    self.call("answerCallbackQuery",
+                              {"callback_query_id": callback.get("id")})
+                return
             if callback.get("data") == "speedtest|run":
                 with contextlib.suppress(Exception):
                     self.call("answerCallbackQuery",
@@ -3276,8 +3583,16 @@ class Telegram:
                     self.edit(chat_id, message["message_id"], screen)
                 else:
                     self.send(chat_id, screen)
+            target = self._auto_refresh_target(callback.get("data"))
+            if target is not None and screen:
+                self._start_auto_refresh(
+                    chat_id, message.get("message_id"), target)
+            else:
+                self._cancel_auto_refresh(chat_id)
             return
         message = update.get("message") or {}
+        if (message.get("chat") or {}).get("id") is not None:
+            self._cancel_auto_refresh(message["chat"]["id"])
         sender = (message.get("from") or {}).get("id")
         chat_id = (message.get("chat") or {}).get("id")
         if chat_id is None or not is_admin(sender, admins):
@@ -3374,6 +3689,7 @@ def main():
     except (urllib.error.URLError, OSError, ValueError, RuntimeError) as exc:
         print(f"getMe failed ({bot._scrub(exc)}); polling anyway",
               file=sys.stderr, flush=True)
+    bot.resume_pending_deletes()
     bot.poll(admins)
 
 

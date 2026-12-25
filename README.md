@@ -26,7 +26,7 @@ code is here so you can read it before you run it.
   (SSH-WS stays on Dropbear.)
   Needs two DNS records (below).
 - **OpenVPN** — TCP and UDP 1194, with `.ovpn` download links. Plus UDP
-  gateway (udpgw) and SOCKS5.
+  gateway (udpgw), SOCKS4, SOCKS5 and HTTP proxy.
 - **Accounts** — you choose the username and password. Quota, IP/device
   limits, expiry, trial accounts, online users. SSH GB quota is real
   per-session traffic, enforced within about a second; raising a maxed
@@ -104,7 +104,9 @@ UDP 53 belongs to Hysteria2/DNSTT. Set the panel up from the menu.
 | SSH-SSL | 445, 777 |
 | OpenVPN | 1194 TCP/UDP |
 | UDP gateway | 7100, 7200, 7300 (in the tunnel) |
-| SOCKS5 | 1080 |
+| SOCKS5 | 1080 TCP+UDP |
+| SOCKS4 | 1081 (userid: username:password) |
+| HTTP proxy | 3128 (APN/browser) |
 | Hysteria2 | UDP 443, UDP 53, UDP 20000–30000 (hopping) |
 | DNSTT | UDP 53 (shared with Hysteria2) |
 
@@ -163,8 +165,8 @@ a phone-app setting, not a server one.
 - **QUIC block (optional, off by default)** can block QUIC inside Xray only,
   forcing YouTube and similar apps to TCP. Hysteria2, DNS, calls and games
   are not affected.
-- **SSH quota** counts SSH traffic (including payload, WS, SSL and DNSTT).
-  OpenVPN and SOCKS5 are not counted.
+- **SSH quota** counts SSH (including payload, WS, SSL and DNSTT),
+  OpenVPN and SOCKS5 traffic on the same account.
 - A carrier can still block UDP or check that port 53 is real DNS. DNSTT is
   actually DNS — and slow, like all DNS tunnels.
 

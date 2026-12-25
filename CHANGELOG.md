@@ -3,6 +3,22 @@
 © TECHCLIN · VPS-AUTOSCRIPT — terminal and Telegram, no web panel.
 Newest first.
 
+## v1.0.10
+
+*2026-12-25*
+
+- **HTTP proxy added** on port 3128, for APN/browser use.
+  Same username and password.
+- **SOCKS4 added** on port 1081. Userid is `username:password`.
+- HTTP proxy and SOCKS4 are TCP only.
+- **One account for everything:** SSH, DNSTT, OpenVPN, SOCKS5,
+  SOCKS4 and HTTP proxy share one quota and one session limit.
+- **SOCKS5 UDP improved,** and quota counts live while connected.
+- **Cleaner account cards.** Payloads and OpenVPN files are behind
+  buttons; requested items delete themselves after 2 minutes.
+- **Online refreshes every 5 seconds** in Telegram, so stale
+  sessions disappear.
+
 ## v1.0.9
 
 *2026-12-23*
